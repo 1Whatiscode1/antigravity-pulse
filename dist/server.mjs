@@ -22203,7 +22203,9 @@ function launchWindowsHudIfAvailable() {
         "-WindowStyle",
         "Hidden",
         "-File",
-        hudScript
+        hudScript,
+        "-FollowParentPid",
+        String(process.pid)
       ],
       {
         stdio: "ignore",

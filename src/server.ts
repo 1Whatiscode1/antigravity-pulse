@@ -194,6 +194,8 @@ function launchWindowsHudIfAvailable(): void {
         'Hidden',
         '-File',
         hudScript,
+        '-FollowParentPid',
+        String(process.pid),
       ],
       {
         stdio: 'ignore',

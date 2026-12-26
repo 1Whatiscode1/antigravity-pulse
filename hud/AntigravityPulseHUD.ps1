@@ -3,11 +3,16 @@
 .SYNOPSIS
   Antigravity Pulse — Minimalist Ring-Based Floating Top-Bar HUD for Windows.
 .DESCRIPTION
-  Docks a sleek translucent glass pill into the empty top bar of Google Antigravity App:
+  Docks a translucent Almond Blossom themed glass pill into the top bar of Google Antigravity:
   - Context ring showing live context window usage & prompt cache hit rate
   - Concentric quota rings: outer ring = 5-hour limit, inner ring = weekly limit
-  Automatically hides when Antigravity is not focused and never steals keyboard focus.
+  - Instant conversation switching via local ~/.gemini/antigravity/annotations/*.pbtxt
+  - Reliable Win32 ShowWindow + HWND_TOPMOST z-order across minimize/restore/Win+D
+  - Zero Runspace/GDI leaks, transcript parse caching, and optional parent-PID watchdog
 #>
+param(
+  [int]$FollowParentPid = 0
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -25,14 +30,15 @@ Add-Type -AssemblyName WindowsBase
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-# Win32 interop for foreground tracking, DWM visible bounds, and non-activating overlay
+# Win32 interop + leak-free C# ThreadPool async runner for `agy usage --json`
 Add-Type -TypeDefinition @"
 using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
-public static class PulseWin32 {
+public static class PulseNative {
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT {
         public int Left;
@@ -45,19 +51,15 @@ public static class PulseWin32 {
     public const int WS_EX_TOOLWINDOW = 0x00000080;
     public const int WS_EX_NOACTIVATE = 0x08000000;
     public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+
     public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
     public const uint SWP_NOSIZE = 0x0001;
     public const uint SWP_NOMOVE = 0x0002;
     public const uint SWP_NOACTIVATE = 0x0010;
     public const uint SWP_SHOWWINDOW = 0x0040;
 
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
-
-    public static void EnsureTopmost(IntPtr hWnd) {
-        if (hWnd == IntPtr.Zero) return;
-        SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    }
+    public const int SW_HIDE = 0;
+    public const int SW_SHOWNOACTIVATE = 4;
 
     [DllImport("user32.dll")]
     public static extern IntPtr GetForegroundWindow();
@@ -67,6 +69,15 @@ public static class PulseWin32 {
 
     [DllImport("user32.dll")]
     public static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
@@ -80,8 +91,26 @@ public static class PulseWin32 {
     [DllImport("user32.dll", SetLastError = true)]
     public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool DestroyIcon(IntPtr hIcon);
+
     [DllImport("dwmapi.dll")]
     public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
+
+    public static void ShowTopmostNoActivate(IntPtr hWnd) {
+        if (hWnd == IntPtr.Zero) return;
+        if (!IsWindowVisible(hWnd)) {
+            ShowWindow(hWnd, SW_SHOWNOACTIVATE);
+        }
+        SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+
+    public static void HideOverlay(IntPtr hWnd) {
+        if (hWnd == IntPtr.Zero) return;
+        if (IsWindowVisible(hWnd)) {
+            ShowWindow(hWnd, SW_HIDE);
+        }
+    }
 
     public static bool TryGetWindowBounds(IntPtr hWnd, out RECT rect) {
         int hr = DwmGetWindowAttribute(hWnd, DWMWA_EXTENDED_FRAME_BOUNDS, out rect, Marshal.SizeOf(typeof(RECT)));
@@ -109,14 +138,84 @@ public static class PulseWin32 {
         GetWindowText(hWnd, sb, sb.Capacity);
         return sb.ToString();
     }
+
+    public static bool IsProcessAlive(int pid) {
+        if (pid <= 0) return true;
+        try {
+            using (var p = Process.GetProcessById(pid)) {
+                return !p.HasExited;
+            }
+        } catch {
+            return false;
+        }
+    }
+
+    // Leak-free ThreadPool runner for `agy usage --json`
+    private static int _quotaInFlight = 0;
+    private static int _quotaGeneration = 0;
+    public static volatile int QuotaExitCode = -999;
+    public static volatile string QuotaStdout = "";
+    public static volatile string QuotaStderr = "";
+
+    public static int GetQuotaGeneration() {
+        return Volatile.Read(ref _quotaGeneration);
+    }
+
+    public static bool IsQuotaInFlight() {
+        return Volatile.Read(ref _quotaInFlight) != 0;
+    }
+
+    public static bool StartQuotaProcess(string agyBin) {
+        if (Interlocked.CompareExchange(ref _quotaInFlight, 1, 0) != 0) {
+            return false;
+        }
+        ThreadPool.QueueUserWorkItem(_ => {
+            try {
+                var psi = new ProcessStartInfo {
+                    FileName = agyBin,
+                    Arguments = "usage --json",
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8
+                };
+                using (var proc = Process.Start(psi)) {
+                    var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+                    var stderrTask = proc.StandardError.ReadToEndAsync();
+                    if (!proc.WaitForExit(14000)) {
+                        try { proc.Kill(); } catch { }
+                        QuotaExitCode = -2;
+                        QuotaStdout = "";
+                        QuotaStderr = "agy usage 超时";
+                    } else {
+                        stdoutTask.Wait(2000);
+                        stderrTask.Wait(2000);
+                        QuotaExitCode = proc.ExitCode;
+                        QuotaStdout = stdoutTask.IsCompleted ? stdoutTask.Result : "";
+                        QuotaStderr = stderrTask.IsCompleted ? stderrTask.Result : "";
+                    }
+                }
+            } catch (Exception ex) {
+                QuotaExitCode = -1;
+                QuotaStdout = "";
+                QuotaStderr = ex.Message;
+            } finally {
+                Interlocked.Increment(ref _quotaGeneration);
+                Volatile.Write(ref _quotaInFlight, 0);
+            }
+        });
+        return true;
+    }
 }
 "@
 
 # ---------------------------------------------------------------------------
 # Preferences persistence (%APPDATA%\AntigravityPulse\prefs.json)
 # ---------------------------------------------------------------------------
-$script:ConfigDir = Join-Path $env:APPDATA 'AntigravityPulse'
-$script:PrefsPath = Join-Path $script:ConfigDir 'prefs.json'
+$script:ConfigDir       = Join-Path $env:APPDATA 'AntigravityPulse'
+$script:PrefsPath       = Join-Path $script:ConfigDir 'prefs.json'
 $script:StartupShortcut = Join-Path ([Environment]::GetFolderPath('Startup')) 'AntigravityPulse.lnk'
 
 $script:Prefs = [ordered]@{
@@ -126,18 +225,43 @@ $script:Prefs = [ordered]@{
   dragUnlocked              = $false
 }
 
-# Active conversation tracking state
+function Load-Prefs {
+  if (Test-Path $script:PrefsPath) {
+    try {
+      $loaded = Get-Content -Raw -Path $script:PrefsPath -Encoding UTF8 | ConvertFrom-Json
+      if ($null -ne $loaded.onlyWhenAntigravityActive) { $script:Prefs.onlyWhenAntigravityActive = [bool]$loaded.onlyWhenAntigravityActive }
+      if ($null -ne $loaded.customOffsetX) { $script:Prefs.customOffsetX = [double]$loaded.customOffsetX }
+      if ($null -ne $loaded.customOffsetY) { $script:Prefs.customOffsetY = [double]$loaded.customOffsetY }
+      if ($null -ne $loaded.dragUnlocked) { $script:Prefs.dragUnlocked = [bool]$loaded.dragUnlocked }
+    } catch {}
+  }
+}
+
+function Save-Prefs {
+  try {
+    if (-not (Test-Path $script:ConfigDir)) {
+      New-Item -ItemType Directory -Force -Path $script:ConfigDir | Out-Null
+    }
+    $script:Prefs | ConvertTo-Json | Set-Content -Path $script:PrefsPath -Encoding UTF8
+  } catch {}
+}
+
+Load-Prefs
+
+# ---------------------------------------------------------------------------
+# Conversation Tracking (100% local annotations/*.pbtxt + cached transcripts)
+# ---------------------------------------------------------------------------
 $script:PinnedConversationId = $null
 $script:LastWindowTitle      = ''
-$script:TitleToIdMap         = @{}
+$script:AnnotationEntries    = @()
 $script:IdToDisplayTitle     = @{}
 $script:IdToLastViewSec      = @{}
 $script:TitleMapFetchedAt    = [DateTime]::MinValue
 $script:RecentConversations  = @()
+$script:TranscriptCache      = @{}
 
 function Unescape-PbtxtString([string]$raw) {
   if ([string]::IsNullOrEmpty($raw)) { return '' }
-  # Decode protobuf octal UTF-8 escapes like \348\257\276 if present
   if ($raw -match '\\[0-7]{3}') {
     $bytes = New-Object System.Collections.Generic.List[byte]
     $i = 0
@@ -165,11 +289,10 @@ function Refresh-ConversationTitleMap([bool]$force = $false) {
     return
   }
 
-  $map = @{}
+  $entries = New-Object System.Collections.ArrayList
   $idToTitle = @{}
   $idToView = @{}
 
-  # Primary (100% local, zero env dependency): ~/.gemini/antigravity/annotations/<id>.pbtxt
   $annDir = Join-Path $env:USERPROFILE '.gemini\antigravity\annotations'
   if (Test-Path $annDir) {
     try {
@@ -178,25 +301,34 @@ function Refresh-ConversationTitleMap([bool]$force = $false) {
         if (-not $cid) { continue }
         try {
           $content = [System.IO.File]::ReadAllText($file, [System.Text.Encoding]::UTF8)
+          $titleVal = ''
+          $viewSec = [int64]0
           if ($content -match 'title\s*:\s*"((?:\\.|[^"\\])*)"') {
-            $t = (Unescape-PbtxtString $Matches[1]).Trim()
-            if ($t) {
-              $idToTitle[$cid] = $t
-              $k = $t.ToLowerInvariant()
-              if (-not $map.ContainsKey($k)) { $map[$k] = $cid }
-            }
+            $titleVal = (Unescape-PbtxtString $Matches[1]).Trim()
           }
           if ($content -match 'last_user_view_time\s*:\s*\{[^}]*seconds\s*:\s*(\d+)') {
-            $idToView[$cid] = [int64]$Matches[1]
+            $viewSec = [int64]$Matches[1]
+          }
+          if ($titleVal) {
+            $idToTitle[$cid] = $titleVal
+            $idToView[$cid] = $viewSec
+            [void]$entries.Add(@{
+              Id       = $cid
+              Title    = $titleVal
+              TitleLow = $titleVal.ToLowerInvariant()
+              ViewSec  = $viewSec
+            })
+          } elseif ($viewSec -gt 0) {
+            $idToView[$cid] = $viewSec
           }
         } catch {}
       }
     } catch {}
   }
 
-  $script:TitleToIdMap = $map
-  $script:IdToDisplayTitle = $idToTitle
-  $script:IdToLastViewSec = $idToView
+  $script:AnnotationEntries = @($entries)
+  $script:IdToDisplayTitle  = $idToTitle
+  $script:IdToLastViewSec   = $idToView
   $script:TitleMapFetchedAt = [DateTime]::UtcNow
 }
 
@@ -207,29 +339,10 @@ function Test-IsBlankViewTitle([string]$winTitle) {
   $blankTitles = @(
     'Antigravity', 'Google Antigravity', 'New Conversation', '新建对话',
     'Settings', '设置', 'Plugins', '插件', 'Customizations', 'Pulse',
-    'Automations', '自动化', 'Scheduled Tasks', 'Projects', '项目'
+    'Automations', '自动化', 'Scheduled Tasks', 'Projects', '项目',
+    'Agent View', 'Home', '主页'
   )
   return ($blankTitles -contains $clean)
-}
-
-function Match-TitleKey([string]$key) {
-  if ($script:TitleToIdMap.ContainsKey($key)) {
-    return $script:TitleToIdMap[$key]
-  }
-  # Prefix / contains match for truncated titles (e.g. "Antigravity Extension Dev")
-  $bestId = $null
-  $bestView = -1
-  foreach ($k in $script:TitleToIdMap.Keys) {
-    if ($k.StartsWith($key) -or ($k.Length -ge 3 -and $key.StartsWith($k))) {
-      $cid = $script:TitleToIdMap[$k]
-      $v = if ($script:IdToLastViewSec.ContainsKey($cid)) { [int64]$script:IdToLastViewSec[$cid] } else { 0 }
-      if ($v -ge $bestView) {
-        $bestView = $v
-        $bestId = $cid
-      }
-    }
-  }
-  return $bestId
 }
 
 function Resolve-ConversationIdByTitle([string]$winTitle) {
@@ -240,40 +353,42 @@ function Resolve-ConversationIdByTitle([string]$winTitle) {
   $key = $cleanNoEllipsis.ToLowerInvariant()
 
   Refresh-ConversationTitleMap $true
-  return (Match-TitleKey $key)
-}
 
-function Load-Prefs {
-  if (Test-Path $script:PrefsPath) {
-    try {
-      $loaded = Get-Content -Raw -Path $script:PrefsPath | ConvertFrom-Json
-      if ($null -ne $loaded.onlyWhenAntigravityActive) { $script:Prefs.onlyWhenAntigravityActive = [bool]$loaded.onlyWhenAntigravityActive }
-      if ($null -ne $loaded.customOffsetX) { $script:Prefs.customOffsetX = [double]$loaded.customOffsetX }
-      if ($null -ne $loaded.customOffsetY) { $script:Prefs.customOffsetY = [double]$loaded.customOffsetY }
-      if ($null -ne $loaded.dragUnlocked) { $script:Prefs.dragUnlocked = [bool]$loaded.dragUnlocked }
-    } catch {}
-  }
-}
-
-function Save-Prefs {
-  try {
-    if (-not (Test-Path $script:ConfigDir)) {
-      New-Item -ItemType Directory -Force -Path $script:ConfigDir | Out-Null
+  # 1. Exact match (if multiple conversations share a title, pick most recently viewed)
+  $bestExactId = $null
+  $bestExactView = [int64]-1
+  foreach ($e in $script:AnnotationEntries) {
+    if ($e.TitleLow -eq $key) {
+      if ($e.ViewSec -ge $bestExactView) {
+        $bestExactView = $e.ViewSec
+        $bestExactId = $e.Id
+      }
     }
-    $script:Prefs | ConvertTo-Json | Set-Content -Path $script:PrefsPath -Encoding UTF8
-  } catch {}
-}
+  }
+  if ($bestExactId) { return $bestExactId }
 
-Load-Prefs
+  # 2. Prefix match for truncated window titles (pick most recently viewed)
+  $bestPrefixId = $null
+  $bestPrefixView = [int64]-1
+  foreach ($e in $script:AnnotationEntries) {
+    $t = [string]$e.TitleLow
+    if ($t.StartsWith($key) -or ($t.Length -ge 3 -and $key.StartsWith($t))) {
+      if ($e.ViewSec -ge $bestPrefixView) {
+        $bestPrefixView = $e.ViewSec
+        $bestPrefixId = $e.Id
+      }
+    }
+  }
+  return $bestPrefixId
+}
 
 # ---------------------------------------------------------------------------
-# Vector Arc Geometry Helper (crisp round-capped circular rings)
+# Vector Arc Geometry Helper
 # ---------------------------------------------------------------------------
 function New-RingArcGeometry([double]$cx, [double]$cy, [double]$radius, [double]$percent) {
   $pct = [Math]::Max(0.0, [Math]::Min(100.0, $percent))
-  if ($pct -le 0.05) {
-    return $null
-  }
+  if ($pct -le 0.05) { return $null }
+
   $angleDeg = if ($pct -ge 99.9) { 359.85 } else { ($pct / 100.0) * 360.0 }
   $angleRad = ($angleDeg - 90.0) * [Math]::PI / 180.0
 
@@ -302,7 +417,7 @@ function New-RingArcGeometry([double]$cx, [double]$cy, [double]$radius, [double]
 }
 
 # ---------------------------------------------------------------------------
-# Data Readers: Local transcript.jsonl (Context) + Official `agy usage --json`
+# Transcript Reader (mtime + size cached -> near-zero CPU)
 # ---------------------------------------------------------------------------
 function Format-Tokens([double]$n) {
   if ($n -ge 1000000) { return ('{0:N2}M' -f ($n / 1000000.0)) }
@@ -312,7 +427,7 @@ function Format-Tokens([double]$n) {
 
 function Resolve-ModelMeta([string]$raw) {
   if ([string]::IsNullOrWhiteSpace($raw)) {
-    return @{ Label = 'Idle'; Window = 1000000 }
+    return @{ Label = '新对话'; Window = 1000000 }
   }
   $m = $raw.Trim().ToLowerInvariant()
   $effort = ''
@@ -325,6 +440,7 @@ function Resolve-ModelMeta([string]$raw) {
   if ($m -like '*neon*')         { return @{ Label = "Neon$suffix"; Window = 1000000 } }
   if ($m -like '*carbon*')       { return @{ Label = "Carbon$suffix"; Window = 1000000 } }
   if ($m -like '*hydrogen*')     { return @{ Label = "Hydrogen$suffix"; Window = 1000000 } }
+  if ($m -like '*helium*')       { return @{ Label = "Helium$suffix"; Window = 1000000 } }
   if ($m -like '*orchestrator*') { return @{ Label = "Orchestrator$suffix"; Window = 1000000 } }
   if ($m -like '*gemini*')       { return @{ Label = $raw; Window = 1000000 } }
   if ($m -like '*claude*')       { return @{ Label = $raw; Window = 200000 } }
@@ -333,6 +449,26 @@ function Resolve-ModelMeta([string]$raw) {
 }
 
 function Parse-SingleTranscript([string]$id, [string]$filePath) {
+  try {
+    $fi = New-Object System.IO.FileInfo($filePath)
+    if (-not $fi.Exists) { return $null }
+    $mtimeTicks = $fi.LastWriteTimeUtc.Ticks
+    $len = $fi.Length
+
+    if ($script:TranscriptCache.ContainsKey($id)) {
+      $cached = $script:TranscriptCache[$id]
+      if ($cached.MtimeTicks -eq $mtimeTicks -and $cached.Length -eq $len) {
+        # Refresh display title in case annotation title arrived later
+        if ($script:IdToDisplayTitle.ContainsKey($id)) {
+          $cached.Data.Title = $script:IdToDisplayTitle[$id]
+        }
+        return $cached.Data
+      }
+    }
+  } catch {
+    return $null
+  }
+
   $model = ''
   $inputTok = 0.0
   $cacheTok = 0.0
@@ -367,8 +503,8 @@ function Parse-SingleTranscript([string]$id, [string]$filePath) {
             $hasCache = ($null -ne $obj.PSObject.Properties['cache_read_tokens'])
             if ($hasInput -or $hasCache) {
               if ($obj.model) { $model = [string]$obj.model }
-              $inputTok = if ($hasInput) { [double]$obj.input_tokens } else { 0.0 }
-              $cacheTok = if ($hasCache) { [double]$obj.cache_read_tokens } else { 0.0 }
+              $inputTok  = if ($hasInput) { [double]$obj.input_tokens } else { 0.0 }
+              $cacheTok  = if ($hasCache) { [double]$obj.cache_read_tokens } else { 0.0 }
               $outputTok = if ($null -ne $obj.PSObject.Properties['output_tokens']) { [double]$obj.output_tokens } else { 0.0 }
               $turns++
             }
@@ -389,12 +525,11 @@ function Parse-SingleTranscript([string]$id, [string]$filePath) {
   $pct = if ($win -gt 0) { [Math]::Min(100.0, [Math]::Round(($active / $win) * 100.0, 1)) } else { 0.0 }
   $cacheRate = if ($active -gt 0) { [Math]::Round(($cacheTok / $active) * 100.0, 0) } else { $null }
 
-  # Prefer official conversation title if known
   $displayTitle = if ($script:IdToDisplayTitle.ContainsKey($id)) { $script:IdToDisplayTitle[$id] } else { $firstPrompt }
   if (-not $displayTitle) { $displayTitle = $id.Substring(0, [Math]::Min(8, $id.Length)) }
 
-  return @{
-    Available      = $true
+  $data = @{
+    Available      = ($turns -gt 0)
     ConversationId = $id
     Title          = $displayTitle
     ModelLabel     = $meta.Label
@@ -404,13 +539,21 @@ function Parse-SingleTranscript([string]$id, [string]$filePath) {
     CacheHitRate   = $cacheRate
     Turns          = $turns
     OutputTokens   = $outputTok
+    MatchedBy      = ''
   }
+
+  $script:TranscriptCache[$id] = @{
+    MtimeTicks = $mtimeTicks
+    Length     = $len
+    Data       = $data
+  }
+  return $data
 }
 
 function Read-ContextSnapshot {
   $brainDir = if ($env:ANTIGRAVITY_BRAIN_DIR) { $env:ANTIGRAVITY_BRAIN_DIR } else { Join-Path $env:USERPROFILE '.gemini\antigravity\brain' }
   if (-not (Test-Path $brainDir)) {
-    return @{ Available = $false }
+    return @{ Available = $false; IsNewChat = $true; Title = '新对话' }
   }
 
   $allFiles = New-Object System.Collections.ArrayList
@@ -426,19 +569,17 @@ function Read-ContextSnapshot {
       }
     }
   } catch {
-    return @{ Available = $false }
+    return @{ Available = $false; IsNewChat = $true; Title = '新对话' }
   }
 
   if ($allFiles.Count -eq 0) {
-    return @{ Available = $false }
+    return @{ Available = $false; IsNewChat = $true; Title = '新对话' }
   }
 
   $sorted = @($allFiles | Sort-Object { $_.Mtime } -Descending)
-
-  # Ensure local annotations title map is warm so titles & view timestamps are ready
   Refresh-ConversationTitleMap $false
 
-  # Refresh recent conversations list (top 8) for right-click switcher
+  # Refresh top 8 recent conversations (cached -> <2ms)
   $recentList = New-Object System.Collections.ArrayList
   foreach ($item in ($sorted | Select-Object -First 8)) {
     $parsedItem = Parse-SingleTranscript $item.Id $item.Path
@@ -448,11 +589,12 @@ function Read-ContextSnapshot {
   }
   $script:RecentConversations = @($recentList)
 
-  # Resolve target conversation:
-  # 1. User-pinned conversation
-  # 2. Blank / New Conversation / Settings screen -> explicitly 0% (no stale context!)
-  # 3. Active Antigravity window title match (instant switch on click!)
-  # 4. Fallback to recent transcript ONLY if LS title map is unavailable
+  # Target resolution:
+  # 1. Pinned conversation
+  # 2. Blank / New Conversation / Settings screen -> 0%
+  # 3. Exact or prefix match on Antigravity window title via local annotations/*.pbtxt
+  # 4. Fallback match against local first prompt
+  # 5. If annotations exist & no match -> new empty chat (0%)
   $targetId = $script:PinnedConversationId
   $matchedBy = if ($targetId) { '已固定' } else { '' }
 
@@ -470,12 +612,11 @@ function Read-ContextSnapshot {
       $targetId = $byTitle
       $matchedBy = '当前窗口'
     } else {
-      # Also try matching window title against local first prompts
       $cleanTitle = (($script:LastWindowTitle -replace '\s*[-—|]\s*Antigravity.*$', '') -replace '(\.{2,}|…)+$', '').Trim().ToLowerInvariant()
       if ($cleanTitle) {
         foreach ($rc in $script:RecentConversations) {
           $rt = ([string]$rc.Title).ToLowerInvariant()
-          if ($rt -and ($rt.StartsWith($cleanTitle) -or $cleanTitle.StartsWith($rt))) {
+          if ($rt -and ($rt.StartsWith($cleanTitle) -or ($rt.Length -ge 3 -and $cleanTitle.StartsWith($rt)))) {
             $targetId = $rc.ConversationId
             $matchedBy = '本地标题'
             break
@@ -484,15 +625,13 @@ function Read-ContextSnapshot {
       }
 
       if (-not $targetId) {
-        if ($script:TitleToIdMap.Count -gt 0) {
-          # LS is connected and this window title has no transcript yet -> brand new empty chat (0%)
+        if ($script:AnnotationEntries.Count -gt 0) {
           return @{
             Available = $false
             IsNewChat = $true
             Title     = $script:LastWindowTitle
           }
         }
-        # Standalone mode without LS connection: fallback to most recently written transcript
         $targetId = $sorted[0].Id
         $matchedBy = '最新活跃'
       }
@@ -501,7 +640,6 @@ function Read-ContextSnapshot {
 
   $targetEntry = $sorted | Where-Object { $_.Id -eq $targetId } | Select-Object -First 1
   if (-not $targetEntry) {
-    # Matched a conversation ID in LS that hasn't written a transcript yet -> 0%
     return @{
       Available = $false
       IsNewChat = $true
@@ -509,17 +647,23 @@ function Read-ContextSnapshot {
     }
   }
 
-  $selected = $script:RecentConversations | Where-Object { $_.ConversationId -eq $targetEntry.Id } | Select-Object -First 1
-  if (-not $selected) {
-    $selected = Parse-SingleTranscript $targetEntry.Id $targetEntry.Path
+  $selected = Parse-SingleTranscript $targetEntry.Id $targetEntry.Path
+  if (-not $selected -or -not $selected.Available) {
+    return @{
+      Available = $false
+      IsNewChat = $true
+      Title     = if ($script:IdToDisplayTitle.ContainsKey($targetId)) { $script:IdToDisplayTitle[$targetId] } else { '新对话' }
+    }
   }
-  if (-not $selected) {
-    return @{ Available = $false; IsNewChat = $true; Title = '新对话' }
-  }
-  $selected.MatchedBy = $matchedBy
-  return $selected
+
+  $clone = $selected.Clone()
+  $clone.MatchedBy = $matchedBy
+  return $clone
 }
 
+# ---------------------------------------------------------------------------
+# Quota Reader (official `agy usage --json` via leak-free C# ThreadPool)
+# ---------------------------------------------------------------------------
 function Find-AgyBinary {
   if ($env:AGY_BIN -and (Test-Path $env:AGY_BIN)) { return $env:AGY_BIN }
   $cmd = Get-Command 'agy' -ErrorAction SilentlyContinue
@@ -568,132 +712,117 @@ function Format-BucketShortLabel([string]$id, [string]$group) {
   return '额度'
 }
 
-# Background quota fetcher (runs asynchronously via Runspace so UI never blocks)
-$script:QuotaState = [hashtable]::Synchronized(@{
+$script:QuotaState = @{
   Status    = 'loading'
   Buckets   = @()
   PlanName  = ''
   FetchedAt = $null
   ErrorMsg  = ''
-  InFlight  = $false
-})
+}
+$script:LastQuotaGeneration = 0
 
 function Start-QuotaFetchAsync {
-  if ($script:QuotaState.InFlight) { return }
-  $script:QuotaState.InFlight = $true
-
   $bin = Find-AgyBinary
   if (-not $bin) {
     $script:QuotaState.Status = 'cli_missing'
     $script:QuotaState.Buckets = @()
-    $script:QuotaState.InFlight = $false
     return
   }
+  [void][PulseNative]::StartQuotaProcess($bin)
+}
 
-  $ps = [PowerShell]::Create()
-  [void]$ps.AddScript({
-    param($agyBin, $state)
-    try {
-      $psi = New-Object System.Diagnostics.ProcessStartInfo
-      $psi.FileName = $agyBin
-      $psi.Arguments = 'usage --json'
-      $psi.UseShellExecute = $false
-      $psi.RedirectStandardOutput = $true
-      $psi.RedirectStandardError = $true
-      $psi.CreateNoWindow = $true
-      $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-      $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+function Consume-QuotaResultIfReady {
+  $gen = [PulseNative]::GetQuotaGeneration()
+  if ($gen -eq $script:LastQuotaGeneration) { return $false }
+  $script:LastQuotaGeneration = $gen
 
-      $proc = [System.Diagnostics.Process]::Start($psi)
-      $stdout = $proc.StandardOutput.ReadToEnd()
-      $stderr = $proc.StandardError.ReadToEnd()
-      if (-not $proc.WaitForExit(12000)) {
-        try { $proc.Kill() } catch {}
-        $state.Status = 'error'
-        $state.ErrorMsg = 'agy usage 超时'
-        return
-      }
+  $exitCode = [PulseNative]::QuotaExitCode
+  $stdout   = [PulseNative]::QuotaStdout
+  $stderr   = [PulseNative]::QuotaStderr
 
-      if ($proc.ExitCode -ne 0) {
-        $msg = ($stderr + ' ' + $stdout).Trim()
-        if ($msg -match 'not logged in|sign in|authenticate|unauthenticated|login|api key') {
-          $state.Status = 'not_logged_in'
-          $state.ErrorMsg = '请先运行 agy 登录'
-        } else {
-          $state.Status = 'error'
-          $state.ErrorMsg = if ($msg.Length -gt 80) { $msg.Substring(0, 80) } else { $msg }
-        }
-        $state.Buckets = @()
-        return
-      }
-
-      $idx = $stdout.IndexOf('{')
-      if ($idx -lt 0) {
-        $state.Status = 'error'
-        $state.ErrorMsg = '无效 JSON 输出'
-        return
-      }
-      $json = $stdout.Substring($idx) | ConvertFrom-Json
-      $data = $json
-      if ($null -ne $json.PSObject.Properties['command'] -and $null -ne $json.command.PSObject.Properties['data']) {
-        $data = $json.command.data
-      } elseif ($null -ne $json.PSObject.Properties['data']) {
-        $data = $json.data
-      }
-
-      $plan = ''
-      foreach ($k in @('plan','plan_name','tier')) {
-        if ($null -ne $data.PSObject.Properties[$k] -and $data.$k) { $plan = [string]$data.$k; break }
-      }
-
-      $parsedBuckets = New-Object System.Collections.ArrayList
-      $rawGroups = if ($null -ne $data.PSObject.Properties['groups'] -and $data.groups) { @($data.groups) } else { @() }
-      foreach ($g in $rawGroups) {
-        $gName = if ($null -ne $g.PSObject.Properties['name'] -and $g.name) { [string]$g.name }
-                 elseif ($null -ne $g.PSObject.Properties['label'] -and $g.label) { [string]$g.label }
-                 else { '' }
-        $gBuckets = if ($null -ne $g.PSObject.Properties['buckets'] -and $g.buckets) { @($g.buckets) } else { @($g) }
-        foreach ($b in $gBuckets) {
-          $frac = $null
-          if ($null -ne $b.PSObject.Properties['remaining_fraction'] -and $null -ne $b.remaining_fraction) {
-            $frac = [double]$b.remaining_fraction
-          } elseif ($null -ne $b.PSObject.Properties['remainingFraction'] -and $null -ne $b.remainingFraction) {
-            $frac = [double]$b.remainingFraction
-          }
-          if ($null -eq $frac) { continue }
-          if ($frac -gt 1.0 -and $frac -le 100.0) { $frac = $frac / 100.0 }
-          $frac = [Math]::Max(0.0, [Math]::Min(1.0, $frac))
-          $bid = if ($null -ne $b.PSObject.Properties['id'] -and $b.id) { [string]$b.id } else { 'quota' }
-          $rt = if ($null -ne $b.PSObject.Properties['reset_time'] -and $b.reset_time) { [string]$b.reset_time }
-                elseif ($null -ne $b.PSObject.Properties['resetTime'] -and $b.resetTime) { [string]$b.resetTime }
-                else { '' }
-          [void]$parsedBuckets.Add(@{
-            Id        = $bid
-            Group     = $gName
-            Pct       = [Math]::Round($frac * 100.0, 1)
-            ResetTime = $rt
-          })
-        }
-      }
-
-      $state.PlanName = $plan
-      $state.Buckets = @($parsedBuckets)
-      $state.Status = 'ok'
-      $state.FetchedAt = [DateTime]::Now
-      $state.ErrorMsg = ''
-    } catch {
-      $state.Status = 'error'
-      $state.ErrorMsg = $_.Exception.Message
-    } finally {
-      $state.InFlight = $false
+  if ($exitCode -ne 0) {
+    $msg = ("$stderr $stdout").Trim()
+    if ($msg -match 'not logged in|sign in|authenticate|unauthenticated|login|api key') {
+      $script:QuotaState.Status = 'not_logged_in'
+      $script:QuotaState.ErrorMsg = '请先运行 agy 登录'
+    } else {
+      $script:QuotaState.Status = 'error'
+      $script:QuotaState.ErrorMsg = if ($msg.Length -gt 80) { $msg.Substring(0, 80) } else { $msg }
     }
-  }).AddArgument($bin).AddArgument($script:QuotaState)
+    $script:QuotaState.Buckets = @()
+    return $true
+  }
 
-  [void]$ps.BeginInvoke()
+  try {
+    $idx = $stdout.IndexOf('{')
+    if ($idx -lt 0) {
+      $script:QuotaState.Status = 'error'
+      $script:QuotaState.ErrorMsg = '无效 JSON 输出'
+      return $true
+    }
+    $json = $stdout.Substring($idx) | ConvertFrom-Json
+    $data = $json
+    if ($null -ne $json.PSObject.Properties['command'] -and $null -ne $json.command.PSObject.Properties['data']) {
+      $data = $json.command.data
+    } elseif ($null -ne $json.PSObject.Properties['data']) {
+      $data = $json.data
+    }
+
+    $plan = ''
+    foreach ($k in @('plan','plan_name','tier')) {
+      if ($null -ne $data.PSObject.Properties[$k] -and $data.$k) { $plan = [string]$data.$k; break }
+    }
+
+    $parsedBuckets = New-Object System.Collections.ArrayList
+    $rawGroups = if ($null -ne $data.PSObject.Properties['groups'] -and $data.groups) { @($data.groups) } else { @() }
+    foreach ($g in $rawGroups) {
+      $gName = if ($null -ne $g.PSObject.Properties['name'] -and $g.name) { [string]$g.name }
+               elseif ($null -ne $g.PSObject.Properties['label'] -and $g.label) { [string]$g.label }
+               else { '' }
+      $gBuckets = if ($null -ne $g.PSObject.Properties['buckets'] -and $g.buckets) { @($g.buckets) } else { @($g) }
+      foreach ($b in $gBuckets) {
+        $frac = $null
+        if ($null -ne $b.PSObject.Properties['remaining_fraction'] -and $null -ne $b.remaining_fraction) {
+          $frac = [double]$b.remaining_fraction
+        } elseif ($null -ne $b.PSObject.Properties['remainingFraction'] -and $null -ne $b.remainingFraction) {
+          $frac = [double]$b.remainingFraction
+        }
+        if ($null -eq $frac) { continue }
+        if ($frac -gt 1.0 -and $frac -le 100.0) { $frac = $frac / 100.0 }
+        $frac = [Math]::Max(0.0, [Math]::Min(1.0, $frac))
+        $bid = if ($null -ne $b.PSObject.Properties['id'] -and $b.id) { [string]$b.id } else { 'quota' }
+        $rt  = if ($null -ne $b.PSObject.Properties['reset_time'] -and $b.reset_time) { [string]$b.reset_time }
+               elseif ($null -ne $b.PSObject.Properties['resetTime'] -and $b.resetTime) { [string]$b.resetTime }
+               else { '' }
+        [void]$parsedBuckets.Add(@{
+          Id        = $bid
+          Group     = $gName
+          Pct       = [Math]::Round($frac * 100.0, 1)
+          ResetTime = $rt
+        })
+      }
+    }
+
+    $script:QuotaState.PlanName  = $plan
+    $script:QuotaState.Buckets   = @($parsedBuckets)
+    $script:QuotaState.Status    = 'ok'
+    $script:QuotaState.FetchedAt = [DateTime]::Now
+    $script:QuotaState.ErrorMsg  = ''
+  } catch {
+    $script:QuotaState.Status = 'error'
+    $script:QuotaState.ErrorMsg = $_.Exception.Message
+  }
+  return $true
 }
 
 # ---------------------------------------------------------------------------
-# WPF Ring-Based Floating Glass Pill UI
+# WPF Almond Blossom Ring-Based Floating Glass Pill UI
+# Palette derived directly from almond-blossom-dark.json:
+#   Surface   #EB141C1F  | Border  #33D8ECEA | Divider #1FC8E0DF
+#   Text      #ECEBE6    | Comment #84989D
+#   Keyword   #D6A9B9 (Blossom Pink)  | Function #98C4CC (Misty Sky)
+#   String    #A2C9AA (Sage Mint)     | Type     #DEC594 (Champagne)
+#   Error     #D6939A (Dusty Rose)
 # ---------------------------------------------------------------------------
 [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -710,74 +839,74 @@ function Start-QuotaFetchAsync {
         UseLayoutRounding="True">
   <Border x:Name="PillBorder"
           CornerRadius="15"
-          Background="#E0161A20"
-          BorderBrush="#1AFFFFFF"
+          Background="#EB141C1F"
+          BorderBrush="#33D8ECEA"
           BorderThickness="1"
           Padding="10,0,7,0"
           Height="30"
           Margin="4">
     <Border.Effect>
-      <DropShadowEffect BlurRadius="10" ShadowDepth="1.5" Opacity="0.28" Color="#000000"/>
+      <DropShadowEffect BlurRadius="10" ShadowDepth="1.5" Opacity="0.30" Color="#080E10"/>
     </Border.Effect>
 
     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-      <!-- Live status dot + active model -->
-      <Ellipse x:Name="LiveDot" Width="5" Height="5" Fill="#5FB38E" VerticalAlignment="Center" Margin="0,0,6,0"/>
+      <!-- Almond Blossom Pink status dot + active model -->
+      <Ellipse x:Name="LiveDot" Width="5" Height="5" Fill="#D6A9B9" VerticalAlignment="Center" Margin="0,0,6,0"/>
       <TextBlock x:Name="TxtModel"
-                 Text="Neon"
-                 Foreground="#C5CDD6"
+                 Text="新对话"
+                 Foreground="#ECEBE6"
                  FontFamily="Segoe UI Variable Text, Segoe UI"
                  FontSize="11"
                  FontWeight="Medium"
                  VerticalAlignment="Center"/>
 
       <!-- Divider -->
-      <Border Width="1" Height="12" Background="#16FFFFFF" Margin="9,0,9,0" VerticalAlignment="Center"/>
+      <Border Width="1" Height="12" Background="#1FC8E0DF" Margin="9,0,9,0" VerticalAlignment="Center"/>
 
-      <!-- Context Ring (20x20) + compact readout -->
+      <!-- Context Ring (20x20, Sage Mint #A2C9AA) -->
       <Canvas Width="20" Height="20" VerticalAlignment="Center" Margin="0,0,6,0">
         <Ellipse Width="16" Height="16" Canvas.Left="2" Canvas.Top="2"
-                 Stroke="#18FFFFFF" StrokeThickness="2.4" Fill="Transparent"/>
+                 Stroke="#22C8E0DF" StrokeThickness="2.4" Fill="Transparent"/>
         <Path x:Name="CtxArc"
-              Stroke="#5FB38E"
+              Stroke="#A2C9AA"
               StrokeThickness="2.4"
               StrokeStartLineCap="Round"
               StrokeEndLineCap="Round"/>
       </Canvas>
       <TextBlock x:Name="TxtCtxPct"
                  Text="0%"
-                 Foreground="#5FB38E"
+                 Foreground="#A2C9AA"
                  FontFamily="Cascadia Mono, Consolas"
                  FontSize="10.5"
                  FontWeight="SemiBold"
                  VerticalAlignment="Center"/>
       <TextBlock x:Name="TxtCtxDetail"
                  Text=" · 0K"
-                 Foreground="#78818C"
+                 Foreground="#84989D"
                  FontFamily="Segoe UI Variable Text, Segoe UI"
                  FontSize="10.5"
                  VerticalAlignment="Center"/>
 
       <!-- Divider -->
-      <Border Width="1" Height="12" Background="#16FFFFFF" Margin="9,0,9,0" VerticalAlignment="Center"/>
+      <Border Width="1" Height="12" Background="#1FC8E0DF" Margin="9,0,9,0" VerticalAlignment="Center"/>
 
-      <!-- Concentric Quota Rings (24x24): Outer = 5h, Inner = Weekly -->
+      <!-- Concentric Quota Rings (24x24): Outer = 5h (#98C4CC), Inner = Weekly (#D6A9B9) -->
       <Canvas x:Name="QuotaRingCanvas" Width="24" Height="24" VerticalAlignment="Center" Margin="0,0,6,0">
         <!-- Outer track (5h, R=10) -->
         <Ellipse Width="20" Height="20" Canvas.Left="2" Canvas.Top="2"
-                 Stroke="#18FFFFFF" StrokeThickness="2.4" Fill="Transparent"/>
+                 Stroke="#22C8E0DF" StrokeThickness="2.4" Fill="Transparent"/>
         <!-- Outer arc (5h) -->
         <Path x:Name="QuotaOuterArc"
-              Stroke="#6B9FC4"
+              Stroke="#98C4CC"
               StrokeThickness="2.4"
               StrokeStartLineCap="Round"
               StrokeEndLineCap="Round"/>
         <!-- Inner track (Weekly, R=6.1) -->
         <Ellipse Width="12.2" Height="12.2" Canvas.Left="5.9" Canvas.Top="5.9"
-                 Stroke="#15FFFFFF" StrokeThickness="2.2" Fill="Transparent"/>
+                 Stroke="#1CC8E0DF" StrokeThickness="2.2" Fill="Transparent"/>
         <!-- Inner arc (Weekly) -->
         <Path x:Name="QuotaInnerArc"
-              Stroke="#5FB38E"
+              Stroke="#D6A9B9"
               StrokeThickness="2.2"
               StrokeStartLineCap="Round"
               StrokeEndLineCap="Round"/>
@@ -786,31 +915,31 @@ function Start-QuotaFetchAsync {
       <!-- Quota numbers (Outer 5h / Inner Weekly) -->
       <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
         <TextBlock Text="5h "
-                   Foreground="#6C7580"
+                   Foreground="#84989D"
                    FontFamily="Segoe UI Variable Text, Segoe UI"
                    FontSize="10"
                    VerticalAlignment="Center"/>
         <TextBlock x:Name="TxtQuota5h"
                    Text="—"
-                   Foreground="#6B9FC4"
+                   Foreground="#98C4CC"
                    FontFamily="Cascadia Mono, Consolas"
                    FontSize="10.5"
                    FontWeight="SemiBold"
                    VerticalAlignment="Center"/>
         <TextBlock x:Name="TxtQuotaSep"
                    Text=" / "
-                   Foreground="#3A414A"
+                   Foreground="#4C5D62"
                    FontSize="10.5"
                    VerticalAlignment="Center"/>
         <TextBlock x:Name="LblQuotaWk"
                    Text="周 "
-                   Foreground="#6C7580"
+                   Foreground="#84989D"
                    FontFamily="Segoe UI Variable Text, Segoe UI"
                    FontSize="10"
                    VerticalAlignment="Center"/>
         <TextBlock x:Name="TxtQuotaWk"
                    Text="—"
-                   Foreground="#5FB38E"
+                   Foreground="#D6A9B9"
                    FontFamily="Cascadia Mono, Consolas"
                    FontSize="10.5"
                    FontWeight="SemiBold"
@@ -820,11 +949,11 @@ function Start-QuotaFetchAsync {
       <!-- Refresh button -->
       <Button x:Name="BtnRefresh"
               Content="↻"
-              ToolTip="刷新额度 (右键查看更多选项)"
+              ToolTip="刷新上下文与额度 (右键查看更多选项)"
               Width="18" Height="18"
               Margin="6,0,0,0"
               Padding="0"
-              Foreground="#6E7681"
+              Foreground="#84989D"
               Background="Transparent"
               BorderThickness="0"
               FontSize="11.5"
@@ -841,8 +970,8 @@ function Start-QuotaFetchAsync {
                   </Border>
                   <ControlTemplate.Triggers>
                     <Trigger Property="IsMouseOver" Value="True">
-                      <Setter TargetName="bg" Property="Background" Value="#20FFFFFF"/>
-                      <Setter Property="Foreground" Value="#FFFFFF"/>
+                      <Setter TargetName="bg" Property="Background" Value="#24C8E0DF"/>
+                      <Setter Property="Foreground" Value="#ECEBE6"/>
                     </Trigger>
                   </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -874,29 +1003,31 @@ $LblQuotaWk      = $window.FindName('LblQuotaWk')
 $TxtQuotaWk      = $window.FindName('TxtQuotaWk')
 $BtnRefresh      = $window.FindName('BtnRefresh')
 
+# Almond Blossom Dark exact syntax & seed brushes
 $brushConverter = New-Object System.Windows.Media.BrushConverter
-$BrushGood   = $brushConverter.ConvertFromString('#5FB38E')
-$BrushCyan   = $brushConverter.ConvertFromString('#6B9FC4')
-$BrushWarn   = $brushConverter.ConvertFromString('#C99D55')
-$BrushDanger = $brushConverter.ConvertFromString('#C96F7B')
-$BrushMuted  = $brushConverter.ConvertFromString('#78818C')
+$BrushSage      = $brushConverter.ConvertFromString('#A2C9AA') # string (sage mint)
+$BrushSky       = $brushConverter.ConvertFromString('#98C4CC') # function (misty sky)
+$BrushBlossom   = $brushConverter.ConvertFromString('#D6A9B9') # keyword (almond blossom pink)
+$BrushChampagne = $brushConverter.ConvertFromString('#DEC594') # className/type (warm gold)
+$BrushRose      = $brushConverter.ConvertFromString('#D6939A') # error (dusty rose)
+$BrushMuted     = $brushConverter.ConvertFromString('#84989D') # comment (slate teal)
 
 function Get-ContextBrush([double]$pct) {
-  if ($pct -ge 85) { return $BrushDanger }
-  if ($pct -ge 60) { return $BrushWarn }
-  return $BrushGood
+  if ($pct -ge 85) { return $BrushRose }
+  if ($pct -ge 60) { return $BrushChampagne }
+  return $BrushSage
 }
 
 function Get-OuterQuotaBrush([double]$pct) {
-  if ($pct -le 15) { return $BrushDanger }
-  if ($pct -le 40) { return $BrushWarn }
-  return $BrushCyan
+  if ($pct -le 15) { return $BrushRose }
+  if ($pct -le 40) { return $BrushChampagne }
+  return $BrushSky
 }
 
 function Get-InnerQuotaBrush([double]$pct) {
-  if ($pct -le 15) { return $BrushDanger }
-  if ($pct -le 40) { return $BrushWarn }
-  return $BrushGood
+  if ($pct -le 15) { return $BrushRose }
+  if ($pct -le 40) { return $BrushChampagne }
+  return $BrushBlossom
 }
 
 # Apply WS_EX_NOACTIVATE + WS_EX_TOOLWINDOW once native handle exists
@@ -904,8 +1035,8 @@ $script:SelfHwnd = [IntPtr]::Zero
 $window.Add_SourceInitialized({
   $helper = New-Object System.Windows.Interop.WindowInteropHelper($window)
   $script:SelfHwnd = $helper.Handle
-  $ex = [PulseWin32]::GetWindowLong($script:SelfHwnd, [PulseWin32]::GWL_EXSTYLE)
-  [void][PulseWin32]::SetWindowLong($script:SelfHwnd, [PulseWin32]::GWL_EXSTYLE, ($ex -bor [PulseWin32]::WS_EX_TOOLWINDOW -bor [PulseWin32]::WS_EX_NOACTIVATE))
+  $ex = [PulseNative]::GetWindowLong($script:SelfHwnd, [PulseNative]::GWL_EXSTYLE)
+  [void][PulseNative]::SetWindowLong($script:SelfHwnd, [PulseNative]::GWL_EXSTYLE, ($ex -bor [PulseNative]::WS_EX_TOOLWINDOW -bor [PulseNative]::WS_EX_NOACTIVATE))
 })
 
 # Drag support when unlocked (or holding Alt + drag anytime)
@@ -932,10 +1063,12 @@ $PillBorder.Add_MouseLeftButtonDown({
 })
 
 $BtnRefresh.Add_Click({
-  $TxtQuota5h.Text = '…'
   Refresh-ConversationTitleMap $true
+  if (-not [PulseNative]::IsQuotaInFlight()) {
+    $TxtQuota5h.Text = '…'
+    Start-QuotaFetchAsync
+  }
   Update-HudText
-  Start-QuotaFetchAsync
 })
 
 function Set-AutoStart([bool]$enable) {
@@ -957,8 +1090,45 @@ function Set-AutoStart([bool]$enable) {
 
 $ctxMenu = New-Object System.Windows.Controls.ContextMenu
 
+$miSwitchConv = New-Object System.Windows.Controls.MenuItem -Property @{ Header = '💬 切换对话 (自动跟随)' }
+$ctxMenu.Add_Opened({
+  $miSwitchConv.Items.Clear()
+  $autoItem = New-Object System.Windows.Controls.MenuItem -Property @{
+    Header      = '✦ 自动跟随当前窗口'
+    IsCheckable = $true
+    IsChecked   = ($null -eq $script:PinnedConversationId)
+  }
+  $autoItem.Add_Click({
+    $script:PinnedConversationId = $null
+    Update-HudText
+  })
+  [void]$miSwitchConv.Items.Add($autoItem)
+  [void]$miSwitchConv.Items.Add((New-Object System.Windows.Controls.Separator))
+
+  foreach ($c in @($script:RecentConversations)) {
+    $cid = $c.ConversationId
+    $lbl = "$($c.Title)  ($([int][Math]::Round([double]$c.UsagePercent))%)"
+    $item = New-Object System.Windows.Controls.MenuItem -Property @{
+      Header      = $lbl
+      IsCheckable = $true
+      IsChecked   = ($script:PinnedConversationId -eq $cid)
+      Tag         = $cid
+    }
+    $item.Add_Click({
+      param($sender, $args)
+      $script:PinnedConversationId = [string]$sender.Tag
+      Update-HudText
+    })
+    [void]$miSwitchConv.Items.Add($item)
+  }
+})
+
 $miRefresh = New-Object System.Windows.Controls.MenuItem -Property @{ Header = '↻ 立即刷新额度' }
-$miRefresh.Add_Click({ $TxtQuota5h.Text = '…'; Start-QuotaFetchAsync })
+$miRefresh.Add_Click({
+  Refresh-ConversationTitleMap $true
+  if (-not [PulseNative]::IsQuotaInFlight()) { $TxtQuota5h.Text = '…'; Start-QuotaFetchAsync }
+  Update-HudText
+})
 
 $miOnlyAgy = New-Object System.Windows.Controls.MenuItem -Property @{ Header = '仅在 Antigravity 前台显示'; IsCheckable = $true; IsChecked = $script:Prefs.onlyWhenAntigravityActive }
 $miOnlyAgy.Add_Click({
@@ -992,40 +1162,6 @@ $miAutoStart.Add_Click({ Set-AutoStart ([bool]$miAutoStart.IsChecked) })
 $miQuit = New-Object System.Windows.Controls.MenuItem -Property @{ Header = '✕ 退出 Antigravity Pulse' }
 $miQuit.Add_Click({ $window.Close() })
 
-$miSwitchConv = New-Object System.Windows.Controls.MenuItem -Property @{ Header = '💬 切换对话 (自动跟随)' }
-
-$ctxMenu.Add_Opened({
-  $miSwitchConv.Items.Clear()
-  $autoItem = New-Object System.Windows.Controls.MenuItem -Property @{
-    Header      = '✦ 自动跟随当前窗口 / 最新对话'
-    IsCheckable = $true
-    IsChecked   = ($null -eq $script:PinnedConversationId)
-  }
-  $autoItem.Add_Click({
-    $script:PinnedConversationId = $null
-    Update-HudText
-  })
-  [void]$miSwitchConv.Items.Add($autoItem)
-  [void]$miSwitchConv.Items.Add((New-Object System.Windows.Controls.Separator))
-
-  foreach ($c in @($script:RecentConversations)) {
-    $cid = $c.ConversationId
-    $lbl = "$($c.Title)  ($([int][Math]::Round([double]$c.UsagePercent))%)"
-    $item = New-Object System.Windows.Controls.MenuItem -Property @{
-      Header      = $lbl
-      IsCheckable = $true
-      IsChecked   = ($script:PinnedConversationId -eq $cid)
-      Tag         = $cid
-    }
-    $item.Add_Click({
-      param($sender, $args)
-      $script:PinnedConversationId = [string]$sender.Tag
-      Update-HudText
-    })
-    [void]$miSwitchConv.Items.Add($item)
-  }
-})
-
 [void]$ctxMenu.Items.Add($miSwitchConv)
 [void]$ctxMenu.Items.Add($miRefresh)
 [void]$ctxMenu.Items.Add($miLogin)
@@ -1038,26 +1174,35 @@ $ctxMenu.Add_Opened({
 [void]$ctxMenu.Items.Add($miQuit)
 $PillBorder.ContextMenu = $ctxMenu
 
-# System Tray Icon
+# System Tray Icon (Almond Blossom concentric ring icon + clean GDI cleanup)
 $script:TrayIcon = New-Object System.Windows.Forms.NotifyIcon
+$script:TrayHIcon = [IntPtr]::Zero
 $bmp = New-Object System.Drawing.Bitmap(16, 16)
 $g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-$g.Clear([System.Drawing.Color]::Transparent)
-$bgBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 20, 24, 31))
-$g.FillEllipse($bgBrush, 1, 1, 14, 14)
-$ringPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 56, 189, 248), 2.0)
-$g.DrawEllipse($ringPen, 2.5, 2.5, 11, 11)
-$dotBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 52, 211, 153))
-$g.FillEllipse($dotBrush, 5.5, 5.5, 5, 5)
-$g.Dispose()
-$script:TrayIcon.Icon = [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
+$bgBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 18, 26, 29))
+$ringPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 152, 196, 204), 2.0)
+$dotBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 214, 169, 185))
+try {
+  $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+  $g.Clear([System.Drawing.Color]::Transparent)
+  $g.FillEllipse($bgBrush, 1, 1, 14, 14)
+  $g.DrawEllipse($ringPen, 2.5, 2.5, 11, 11)
+  $g.FillEllipse($dotBrush, 5.5, 5.5, 5, 5)
+  $script:TrayHIcon = $bmp.GetHicon()
+  $script:TrayIcon.Icon = [System.Drawing.Icon]::FromHandle($script:TrayHIcon)
+} finally {
+  $dotBrush.Dispose()
+  $ringPen.Dispose()
+  $bgBrush.Dispose()
+  $g.Dispose()
+  $bmp.Dispose()
+}
 $script:TrayIcon.Text = 'Antigravity Pulse HUD'
 $script:TrayIcon.Visible = $true
 
 $trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $tRefresh = $trayMenu.Items.Add('立即刷新额度')
-$tRefresh.Add_Click({ $window.Dispatcher.Invoke({ $TxtQuota5h.Text = '…'; Start-QuotaFetchAsync }) })
+$tRefresh.Add_Click({ $window.Dispatcher.Invoke({ Refresh-ConversationTitleMap $true; if (-not [PulseNative]::IsQuotaInFlight()) { $TxtQuota5h.Text = '…'; Start-QuotaFetchAsync }; Update-HudText }) })
 $tReset = $trayMenu.Items.Add('重置到顶部栏居中')
 $tReset.Add_Click({ $window.Dispatcher.Invoke({ $script:Prefs.customOffsetX = $null; $script:Prefs.customOffsetY = $null; Save-Prefs }) })
 $tQuit = $trayMenu.Items.Add('退出 Antigravity Pulse')
@@ -1065,14 +1210,14 @@ $tQuit.Add_Click({ $window.Dispatcher.Invoke({ $window.Close() }) })
 $script:TrayIcon.ContextMenuStrip = $trayMenu
 
 # ---------------------------------------------------------------------------
-# UI Update & Window Tracking Timers
+# UI Update & Rock-Solid Win32 Window Tracking
 # ---------------------------------------------------------------------------
 function Update-HudText {
   $ctx = Read-ContextSnapshot
   $tooltipLines = New-Object System.Collections.Generic.List[string]
 
   if ($ctx.Available) {
-    $LiveDot.Fill = $BrushGood
+    $LiveDot.Fill = $BrushBlossom
     $TxtModel.Text = $ctx.ModelLabel
     $pct = [double]$ctx.UsagePercent
     $ctxBrush = Get-ContextBrush $pct
@@ -1120,7 +1265,7 @@ function Update-HudText {
 
     $QuotaRingCanvas.Visibility = [System.Windows.Visibility]::Visible
 
-    # Outer ring = 5-hour quota (center 12,12; radius 10.0)
+    # Outer ring = 5-hour quota (Misty Sky #98C4CC)
     $p5 = [double]$b5h.Pct
     $br5 = Get-OuterQuotaBrush $p5
     $QuotaOuterArc.Stroke = $br5
@@ -1128,7 +1273,7 @@ function Update-HudText {
     $TxtQuota5h.Text = "$([int][Math]::Round($p5))%"
     $TxtQuota5h.Foreground = $br5
 
-    # Inner ring = Weekly quota (center 12,12; radius 6.1)
+    # Inner ring = Weekly quota (Almond Blossom Pink #D6A9B9)
     if ($null -ne $bWk) {
       $TxtQuotaSep.Visibility = [System.Windows.Visibility]::Visible
       $LblQuotaWk.Visibility  = [System.Windows.Visibility]::Visible
@@ -1165,10 +1310,10 @@ function Update-HudText {
 
     if ($qs.Status -eq 'ok') {
       $TxtQuota5h.Text = if ($qs.PlanName) { $qs.PlanName } else { '共享' }
-      $TxtQuota5h.Foreground = $BrushCyan
+      $TxtQuota5h.Foreground = $BrushSky
     } elseif ($qs.Status -eq 'not_logged_in') {
       $TxtQuota5h.Text = '需登录'
-      $TxtQuota5h.Foreground = $BrushWarn
+      $TxtQuota5h.Foreground = $BrushChampagne
       $tooltipLines.Add('额度: 请在终端运行 agy 登录 Google 账号')
     } elseif ($qs.Status -eq 'cli_missing') {
       $TxtQuota5h.Text = '未装 agy'
@@ -1178,38 +1323,55 @@ function Update-HudText {
       $TxtQuota5h.Foreground = $BrushMuted
     } else {
       $TxtQuota5h.Text = '错误'
-      $TxtQuota5h.Foreground = $BrushDanger
+      $TxtQuota5h.Foreground = $BrushRose
       if ($qs.ErrorMsg) { $tooltipLines.Add("额度错误: $($qs.ErrorMsg)") }
     }
   }
 
   $tooltipLines.Add('')
-  $tooltipLines.Add('提示: Alt+拖动可调整位置 · 右键可开启开机自启')
+  $tooltipLines.Add('提示: Alt+拖动可调整位置 · 右键可切换对话/开机自启')
   $PillBorder.ToolTip = ($tooltipLines -join "`n")
 }
 
-$script:WasHiddenOrMinimized = $true
+$script:TrackTickCount = 0
 
 function Update-WindowPosition {
-  $fg = [PulseWin32]::GetForegroundWindow()
+  $script:TrackTickCount++
+
+  # Consume async quota result immediately when background thread completes
+  if (Consume-QuotaResultIfReady) {
+    Update-HudText
+  }
+
+  # Watchdog: exit cleanly if spawned by Antigravity MCP server and parent died
+  if ($FollowParentPid -gt 0 -and ($script:TrackTickCount % 40 -eq 0)) {
+    if (-not [PulseNative]::IsProcessAlive($FollowParentPid)) {
+      $window.Close()
+      return
+    }
+  }
+
+  $fg = [PulseNative]::GetForegroundWindow()
   if ($fg -eq [IntPtr]::Zero) { return }
   if ($fg -eq $script:SelfHwnd) { return }
+  if ($ctxMenu.IsOpen) { return }
 
-  $procName = [PulseWin32]::GetProcessName($fg)
-  $title = [PulseWin32]::GetTitle($fg)
+  $procName = [PulseNative]::GetProcessName($fg)
+  $title = [PulseNative]::GetTitle($fg)
   $isAntigravity = ($procName -match 'antigravity') -or ($title -match 'Antigravity')
 
-  if ($isAntigravity -and -not [PulseWin32]::IsIconic($fg)) {
+  if ($isAntigravity -and -not [PulseNative]::IsIconic($fg)) {
     if ($title -and ($title -ne $script:LastWindowTitle)) {
       $script:LastWindowTitle = $title
       if ($null -eq $script:PinnedConversationId) {
         Update-HudText
       }
     }
-    $rect = New-Object PulseWin32+RECT
-    if ([PulseWin32]::TryGetWindowBounds($fg, [ref]$rect)) {
-      # Skip transient off-screen bounds during minimize/restore animation
-      if ($rect.Left -le -10000 -or $rect.Top -le -10000 -or ($rect.Right - $rect.Left) -lt 200) {
+
+    $rect = New-Object PulseNative+RECT
+    if ([PulseNative]::TryGetWindowBounds($fg, [ref]$rect)) {
+      # Ignore transient off-screen coordinates during minimize/restore animation
+      if ($rect.Left -le -10000 -or $rect.Top -le -10000 -or ($rect.Right - $rect.Left) -lt 220) {
         return
       }
 
@@ -1222,49 +1384,44 @@ function Update-WindowPosition {
         $scaleY = $m.M22
       }
 
-      $winLeft = $rect.Left * $scaleX
-      $winTop = $rect.Top * $scaleY
+      $winLeft  = $rect.Left * $scaleX
+      $winTop   = $rect.Top * $scaleY
       $winWidth = ($rect.Right - $rect.Left) * $scaleX
       $script:LastAntigravityBounds = @{ Left = $winLeft; Top = $winTop; Width = $winWidth }
 
-      $needsReassertTopmost = $script:WasHiddenOrMinimized -or ($window.Visibility -ne [System.Windows.Visibility]::Visible)
-      if ($window.Visibility -ne [System.Windows.Visibility]::Visible) {
-        $window.Visibility = [System.Windows.Visibility]::Visible
-      }
-      if ($window.WindowState -ne [System.Windows.WindowState]::Normal) {
-        $window.WindowState = [System.Windows.WindowState]::Normal
-      }
-
-      $pillW = if ($window.ActualWidth -gt 0) { $window.ActualWidth } else { 320.0 }
+      $pillW = if ($window.ActualWidth -gt 0) { $window.ActualWidth } else { 310.0 }
       if ($null -ne $script:Prefs.customOffsetX -and $null -ne $script:Prefs.customOffsetY) {
         $targetLeft = $winLeft + [double]$script:Prefs.customOffsetX
-        $targetTop = $winTop + [double]$script:Prefs.customOffsetY
+        $targetTop  = $winTop + [double]$script:Prefs.customOffsetY
       } else {
-        $targetLeft = $winLeft + (($winWidth - $pillW) / 2.0)
+        $centeredLeft = $winLeft + (($winWidth - $pillW) / 2.0)
+        # Keep clear of left nav icons (~190px) and right window buttons (~145px) when possible
+        $minLeft = $winLeft + 190.0
+        $maxLeft = $winLeft + $winWidth - $pillW - 145.0
+        if ($maxLeft -ge $minLeft) {
+          $targetLeft = [Math]::Max($minLeft, [Math]::Min($maxLeft, $centeredLeft))
+        } else {
+          $targetLeft = $centeredLeft
+        }
         $targetTop = $winTop + 1.0
       }
 
       if ([Math]::Abs($window.Left - $targetLeft) -gt 0.5) { $window.Left = $targetLeft }
       if ([Math]::Abs($window.Top - $targetTop) -gt 0.5)   { $window.Top = $targetTop }
 
-      if ($needsReassertTopmost) {
-        $window.Topmost = $false
-        $window.Topmost = $true
-        [PulseWin32]::EnsureTopmost($script:SelfHwnd)
-        $script:WasHiddenOrMinimized = $false
+      # Native Win32 show + topmost re-assert (never tears down WPF layered surface, survives minimize/Win+D)
+      $wasHidden = -not [PulseNative]::IsWindowVisible($script:SelfHwnd)
+      if ($wasHidden -or ($script:TrackTickCount % 7 -eq 0)) {
+        [PulseNative]::ShowTopmostNoActivate($script:SelfHwnd)
       }
     }
   } else {
-    $script:WasHiddenOrMinimized = $true
     if ($script:Prefs.onlyWhenAntigravityActive) {
-      if ($window.Visibility -eq [System.Windows.Visibility]::Visible) {
-        $window.Visibility = [System.Windows.Visibility]::Collapsed
-      }
+      [PulseNative]::HideOverlay($script:SelfHwnd)
     } else {
-      if ($window.Visibility -ne [System.Windows.Visibility]::Visible) {
-        $window.Visibility = [System.Windows.Visibility]::Visible
+      if (-not [PulseNative]::IsWindowVisible($script:SelfHwnd) -or ($script:TrackTickCount % 10 -eq 0)) {
+        [PulseNative]::ShowTopmostNoActivate($script:SelfHwnd)
       }
-      [PulseWin32]::EnsureTopmost($script:SelfHwnd)
     }
   }
 }
@@ -1302,6 +1459,9 @@ $window.Add_Closed({
   if ($script:TrayIcon) {
     $script:TrayIcon.Visible = $false
     $script:TrayIcon.Dispose()
+  }
+  if ($script:TrayHIcon -ne [IntPtr]::Zero) {
+    try { [void][PulseNative]::DestroyIcon($script:TrayHIcon) } catch {}
   }
   if ($script:AppMutex) {
     try { $script:AppMutex.ReleaseMutex() } catch {}
