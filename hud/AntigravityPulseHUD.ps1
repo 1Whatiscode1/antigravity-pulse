@@ -117,54 +117,75 @@ $script:Prefs = [ordered]@{
 $script:PinnedConversationId = $null
 $script:LastWindowTitle      = ''
 $script:TitleToIdMap         = @{}
+$script:IdToDisplayTitle     = @{}
+$script:IdToLastViewSec      = @{}
 $script:TitleMapFetchedAt    = [DateTime]::MinValue
 $script:RecentConversations  = @()
 
-function Refresh-ConversationTitleMap([bool]$force = $false) {
-  $addr = $env:ANTIGRAVITY_LS_ADDRESS
-  $csrf = $env:ANTIGRAVITY_CSRF_TOKEN
-  if ([string]::IsNullOrWhiteSpace($addr) -or [string]::IsNullOrWhiteSpace($csrf)) {
-    return
-  }
-  if (-not $force -and (([DateTime]::UtcNow - $script:TitleMapFetchedAt).TotalSeconds -lt 15)) {
-    return
-  }
-  try {
-    $wc = New-Object System.Net.WebClient
-    $wc.Encoding = [System.Text.Encoding]::UTF8
-    $wc.Headers.Add('Content-Type', 'application/json')
-    $wc.Headers.Add('Connect-Protocol-Version', '1')
-    $wc.Headers.Add('x-antigravity-csrf-token', $csrf)
-    $rawJson = $wc.UploadString("http://$addr/product.v1.ConversationService/ListConversations", 'POST', '{"pageSize":80,"includeArchived":false}')
-    $wc.Dispose()
-
-    $resp = $rawJson | ConvertFrom-Json
-    $map = @{}
-    $idToTitle = @{}
-    if ($resp -and $resp.conversations) {
-      foreach ($c in @($resp.conversations)) {
-        $cid = [string]$c.id
-        if (-not $cid) { continue }
-        $t1 = if ($c.annotations -and $c.annotations.title) { ([string]$c.annotations.title).Trim() } else { '' }
-        $t2 = if ($c.state -and $c.state.summary) { ([string]$c.state.summary).Trim() } else { '' }
-        if ($t1) {
-          $map[$t1.ToLowerInvariant()] = $cid
-          $idToTitle[$cid] = $t1
-        }
-        if ($t2) {
-          $k2 = $t2.ToLowerInvariant()
-          if (-not $map.ContainsKey($k2)) { $map[$k2] = $cid }
-          if (-not $idToTitle.ContainsKey($cid)) { $idToTitle[$cid] = $t2 }
-        }
+function Unescape-PbtxtString([string]$raw) {
+  if ([string]::IsNullOrEmpty($raw)) { return '' }
+  # Decode protobuf octal UTF-8 escapes like \348\257\276 if present
+  if ($raw -match '\\[0-7]{3}') {
+    $bytes = New-Object System.Collections.Generic.List[byte]
+    $i = 0
+    while ($i -lt $raw.Length) {
+      if ($raw[$i] -eq '\' -and ($i + 3) -lt $raw.Length -and $raw.Substring($i + 1, 3) -match '^[0-7]{3}$') {
+        [void]$bytes.Add([Convert]::ToByte($raw.Substring($i + 1, 3), 8))
+        $i += 4
+      } elseif ($raw[$i] -eq '\' -and ($i + 1) -lt $raw.Length) {
+        $next = $raw[$i + 1]
+        $ch = switch ($next) { 'n' { "`n" } 't' { "`t" } 'r' { "`r" } default { [string]$next } }
+        foreach ($b in [System.Text.Encoding]::UTF8.GetBytes($ch)) { [void]$bytes.Add($b) }
+        $i += 2
+      } else {
+        foreach ($b in [System.Text.Encoding]::UTF8.GetBytes([string]$raw[$i])) { [void]$bytes.Add($b) }
+        $i++
       }
     }
-    $script:TitleToIdMap = $map
-    $script:IdToDisplayTitle = $idToTitle
-    $script:TitleMapFetchedAt = [DateTime]::UtcNow
-  } catch {}
+    return [System.Text.Encoding]::UTF8.GetString($bytes.ToArray())
+  }
+  return ($raw -replace '\\"', '"' -replace '\\\\', '\')
 }
 
-$script:IdToDisplayTitle = @{}
+function Refresh-ConversationTitleMap([bool]$force = $false) {
+  if (-not $force -and (([DateTime]::UtcNow - $script:TitleMapFetchedAt).TotalSeconds -lt 1.5)) {
+    return
+  }
+
+  $map = @{}
+  $idToTitle = @{}
+  $idToView = @{}
+
+  # Primary (100% local, zero env dependency): ~/.gemini/antigravity/annotations/<id>.pbtxt
+  $annDir = Join-Path $env:USERPROFILE '.gemini\antigravity\annotations'
+  if (Test-Path $annDir) {
+    try {
+      foreach ($file in [System.IO.Directory]::EnumerateFiles($annDir, '*.pbtxt')) {
+        $cid = [System.IO.Path]::GetFileNameWithoutExtension($file)
+        if (-not $cid) { continue }
+        try {
+          $content = [System.IO.File]::ReadAllText($file, [System.Text.Encoding]::UTF8)
+          if ($content -match 'title\s*:\s*"((?:\\.|[^"\\])*)"') {
+            $t = (Unescape-PbtxtString $Matches[1]).Trim()
+            if ($t) {
+              $idToTitle[$cid] = $t
+              $k = $t.ToLowerInvariant()
+              if (-not $map.ContainsKey($k)) { $map[$k] = $cid }
+            }
+          }
+          if ($content -match 'last_user_view_time\s*:\s*\{[^}]*seconds\s*:\s*(\d+)') {
+            $idToView[$cid] = [int64]$Matches[1]
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+
+  $script:TitleToIdMap = $map
+  $script:IdToDisplayTitle = $idToTitle
+  $script:IdToLastViewSec = $idToView
+  $script:TitleMapFetchedAt = [DateTime]::UtcNow
+}
 
 function Test-IsBlankViewTitle([string]$winTitle) {
   if ([string]::IsNullOrWhiteSpace($winTitle)) { return $true }
@@ -178,33 +199,35 @@ function Test-IsBlankViewTitle([string]$winTitle) {
   return ($blankTitles -contains $clean)
 }
 
-function Resolve-ConversationIdByTitle([string]$winTitle) {
-  if (Test-IsBlankViewTitle $winTitle) { return $null }
-  $clean = ($winTitle -replace '\s*[-—|]\s*Antigravity.*$', '').Trim()
-  # Strip trailing ellipsis ("..." or "…") added when Antigravity truncates long titles
-  $cleanNoEllipsis = ($clean -replace '(\.{2,}|…)+$', '').Trim()
-  if ([string]::IsNullOrWhiteSpace($cleanNoEllipsis)) { return $null }
-  $key = $cleanNoEllipsis.ToLowerInvariant()
-
-  Refresh-ConversationTitleMap $false
-  $found = Match-TitleKey $key
-  if ($found) { return $found }
-
-  # Force refresh once in case this conversation was just created/renamed
-  Refresh-ConversationTitleMap $true
-  return (Match-TitleKey $key)
-}
-
 function Match-TitleKey([string]$key) {
   if ($script:TitleToIdMap.ContainsKey($key)) {
     return $script:TitleToIdMap[$key]
   }
+  # Prefix / contains match for truncated titles (e.g. "Antigravity Extension Dev")
+  $bestId = $null
+  $bestView = -1
   foreach ($k in $script:TitleToIdMap.Keys) {
-    if ($k.StartsWith($key) -or ($k.Length -ge 4 -and $key.StartsWith($k))) {
-      return $script:TitleToIdMap[$k]
+    if ($k.StartsWith($key) -or ($k.Length -ge 3 -and $key.StartsWith($k))) {
+      $cid = $script:TitleToIdMap[$k]
+      $v = if ($script:IdToLastViewSec.ContainsKey($cid)) { [int64]$script:IdToLastViewSec[$cid] } else { 0 }
+      if ($v -ge $bestView) {
+        $bestView = $v
+        $bestId = $cid
+      }
     }
   }
-  return $null
+  return $bestId
+}
+
+function Resolve-ConversationIdByTitle([string]$winTitle) {
+  if (Test-IsBlankViewTitle $winTitle) { return $null }
+  $clean = ($winTitle -replace '\s*[-—|]\s*Antigravity.*$', '').Trim()
+  $cleanNoEllipsis = ($clean -replace '(\.{2,}|…)+$', '').Trim()
+  if ([string]::IsNullOrWhiteSpace($cleanNoEllipsis)) { return $null }
+  $key = $cleanNoEllipsis.ToLowerInvariant()
+
+  Refresh-ConversationTitleMap $true
+  return (Match-TitleKey $key)
 }
 
 function Load-Prefs {
@@ -398,6 +421,9 @@ function Read-ContextSnapshot {
   }
 
   $sorted = @($allFiles | Sort-Object { $_.Mtime } -Descending)
+
+  # Ensure local annotations title map is warm so titles & view timestamps are ready
+  Refresh-ConversationTitleMap $false
 
   # Refresh recent conversations list (top 8) for right-click switcher
   $recentList = New-Object System.Collections.ArrayList
@@ -671,75 +697,75 @@ function Start-QuotaFetchAsync {
         UseLayoutRounding="True">
   <Border x:Name="PillBorder"
           CornerRadius="15"
-          Background="#EC14181F"
-          BorderBrush="#24FFFFFF"
+          Background="#E0161A20"
+          BorderBrush="#1AFFFFFF"
           BorderThickness="1"
           Padding="10,0,7,0"
           Height="30"
           Margin="4">
     <Border.Effect>
-      <DropShadowEffect BlurRadius="12" ShadowDepth="2" Opacity="0.42" Color="#000000"/>
+      <DropShadowEffect BlurRadius="10" ShadowDepth="1.5" Opacity="0.28" Color="#000000"/>
     </Border.Effect>
 
     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
       <!-- Live status dot + active model -->
-      <Ellipse x:Name="LiveDot" Width="5.5" Height="5.5" Fill="#34D399" VerticalAlignment="Center" Margin="0,0,6,0"/>
+      <Ellipse x:Name="LiveDot" Width="5" Height="5" Fill="#5FB38E" VerticalAlignment="Center" Margin="0,0,6,0"/>
       <TextBlock x:Name="TxtModel"
                  Text="Neon"
-                 Foreground="#E6EDF3"
+                 Foreground="#C5CDD6"
                  FontFamily="Segoe UI Variable Text, Segoe UI"
                  FontSize="11"
-                 FontWeight="SemiBold"
+                 FontWeight="Medium"
                  VerticalAlignment="Center"/>
 
       <!-- Divider -->
-      <Border Width="1" Height="13" Background="#1FFFFFFF" Margin="9,0,9,0" VerticalAlignment="Center"/>
+      <Border Width="1" Height="12" Background="#16FFFFFF" Margin="9,0,9,0" VerticalAlignment="Center"/>
 
       <!-- Context Ring (20x20) + compact readout -->
       <Canvas Width="20" Height="20" VerticalAlignment="Center" Margin="0,0,6,0">
         <Ellipse Width="16" Height="16" Canvas.Left="2" Canvas.Top="2"
-                 Stroke="#22FFFFFF" StrokeThickness="2.5" Fill="Transparent"/>
+                 Stroke="#18FFFFFF" StrokeThickness="2.4" Fill="Transparent"/>
         <Path x:Name="CtxArc"
-              Stroke="#34D399"
-              StrokeThickness="2.5"
+              Stroke="#5FB38E"
+              StrokeThickness="2.4"
               StrokeStartLineCap="Round"
               StrokeEndLineCap="Round"/>
       </Canvas>
       <TextBlock x:Name="TxtCtxPct"
                  Text="0%"
-                 Foreground="#34D399"
+                 Foreground="#5FB38E"
                  FontFamily="Cascadia Mono, Consolas"
-                 FontSize="11"
+                 FontSize="10.5"
                  FontWeight="SemiBold"
                  VerticalAlignment="Center"/>
       <TextBlock x:Name="TxtCtxDetail"
                  Text=" · 0K"
-                 Foreground="#8B949E"
+                 Foreground="#78818C"
                  FontFamily="Segoe UI Variable Text, Segoe UI"
                  FontSize="10.5"
                  VerticalAlignment="Center"/>
 
       <!-- Divider -->
-      <Border Width="1" Height="13" Background="#1FFFFFFF" Margin="9,0,9,0" VerticalAlignment="Center"/>
+      <Border Width="1" Height="12" Background="#16FFFFFF" Margin="9,0,9,0" VerticalAlignment="Center"/>
 
       <!-- Concentric Quota Rings (24x24): Outer = 5h, Inner = Weekly -->
       <Canvas x:Name="QuotaRingCanvas" Width="24" Height="24" VerticalAlignment="Center" Margin="0,0,6,0">
         <!-- Outer track (5h, R=10) -->
         <Ellipse Width="20" Height="20" Canvas.Left="2" Canvas.Top="2"
-                 Stroke="#22FFFFFF" StrokeThickness="2.5" Fill="Transparent"/>
+                 Stroke="#18FFFFFF" StrokeThickness="2.4" Fill="Transparent"/>
         <!-- Outer arc (5h) -->
         <Path x:Name="QuotaOuterArc"
-              Stroke="#38BDF8"
-              StrokeThickness="2.5"
+              Stroke="#6B9FC4"
+              StrokeThickness="2.4"
               StrokeStartLineCap="Round"
               StrokeEndLineCap="Round"/>
         <!-- Inner track (Weekly, R=6.1) -->
         <Ellipse Width="12.2" Height="12.2" Canvas.Left="5.9" Canvas.Top="5.9"
-                 Stroke="#1EFFFFFF" StrokeThickness="2.3" Fill="Transparent"/>
+                 Stroke="#15FFFFFF" StrokeThickness="2.2" Fill="Transparent"/>
         <!-- Inner arc (Weekly) -->
         <Path x:Name="QuotaInnerArc"
-              Stroke="#34D399"
-              StrokeThickness="2.3"
+              Stroke="#5FB38E"
+              StrokeThickness="2.2"
               StrokeStartLineCap="Round"
               StrokeEndLineCap="Round"/>
       </Canvas>
@@ -747,33 +773,33 @@ function Start-QuotaFetchAsync {
       <!-- Quota numbers (Outer 5h / Inner Weekly) -->
       <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
         <TextBlock Text="5h "
-                   Foreground="#7D8590"
+                   Foreground="#6C7580"
                    FontFamily="Segoe UI Variable Text, Segoe UI"
                    FontSize="10"
                    VerticalAlignment="Center"/>
         <TextBlock x:Name="TxtQuota5h"
                    Text="—"
-                   Foreground="#38BDF8"
+                   Foreground="#6B9FC4"
                    FontFamily="Cascadia Mono, Consolas"
-                   FontSize="11"
+                   FontSize="10.5"
                    FontWeight="SemiBold"
                    VerticalAlignment="Center"/>
         <TextBlock x:Name="TxtQuotaSep"
                    Text=" / "
-                   Foreground="#3D444D"
+                   Foreground="#3A414A"
                    FontSize="10.5"
                    VerticalAlignment="Center"/>
         <TextBlock x:Name="LblQuotaWk"
                    Text="周 "
-                   Foreground="#7D8590"
+                   Foreground="#6C7580"
                    FontFamily="Segoe UI Variable Text, Segoe UI"
                    FontSize="10"
                    VerticalAlignment="Center"/>
         <TextBlock x:Name="TxtQuotaWk"
                    Text="—"
-                   Foreground="#34D399"
+                   Foreground="#5FB38E"
                    FontFamily="Cascadia Mono, Consolas"
-                   FontSize="11"
+                   FontSize="10.5"
                    FontWeight="SemiBold"
                    VerticalAlignment="Center"/>
       </StackPanel>
@@ -836,11 +862,11 @@ $TxtQuotaWk      = $window.FindName('TxtQuotaWk')
 $BtnRefresh      = $window.FindName('BtnRefresh')
 
 $brushConverter = New-Object System.Windows.Media.BrushConverter
-$BrushGood   = $brushConverter.ConvertFromString('#34D399')
-$BrushCyan   = $brushConverter.ConvertFromString('#38BDF8')
-$BrushWarn   = $brushConverter.ConvertFromString('#FBBF24')
-$BrushDanger = $brushConverter.ConvertFromString('#FB7185')
-$BrushMuted  = $brushConverter.ConvertFromString('#8B949E')
+$BrushGood   = $brushConverter.ConvertFromString('#5FB38E')
+$BrushCyan   = $brushConverter.ConvertFromString('#6B9FC4')
+$BrushWarn   = $brushConverter.ConvertFromString('#C99D55')
+$BrushDanger = $brushConverter.ConvertFromString('#C96F7B')
+$BrushMuted  = $brushConverter.ConvertFromString('#78818C')
 
 function Get-ContextBrush([double]$pct) {
   if ($pct -ge 85) { return $BrushDanger }
@@ -894,6 +920,8 @@ $PillBorder.Add_MouseLeftButtonDown({
 
 $BtnRefresh.Add_Click({
   $TxtQuota5h.Text = '…'
+  Refresh-ConversationTitleMap $true
+  Update-HudText
   Start-QuotaFetchAsync
 })
 
