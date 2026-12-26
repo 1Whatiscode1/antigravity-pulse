@@ -61,6 +61,108 @@ public static class PulseNative {
     public const int SW_HIDE = 0;
     public const int SW_SHOWNOACTIVATE = 4;
 
+    private const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+    private const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
+    private const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+    private const uint EVENT_SYSTEM_MINIMIZESTART = 0x0016;
+    private const uint EVENT_SYSTEM_MINIMIZEEND = 0x0017;
+    private const uint EVENT_OBJECT_LOCATIONCHANGE = 0x800B;
+    private const int OBJID_WINDOW = 0;
+    private const int CHILDID_SELF = 0;
+
+    private delegate void WinEventDelegate(
+        IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
+        int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetWinEventHook(
+        uint eventMin, uint eventMax, IntPtr hmodWinEventProc,
+        WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+
+    [DllImport("user32.dll")]
+    private static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+
+    private static WinEventDelegate _hookProc;
+    private static IntPtr _hookForeground = IntPtr.Zero;
+    private static IntPtr _hookMinimize = IntPtr.Zero;
+    private static IntPtr _hookLocation = IntPtr.Zero;
+    private static IntPtr _selfHwndRef = IntPtr.Zero;
+    private static IntPtr _trackedTargetHwnd = IntPtr.Zero;
+    private static bool _onlyWhenActive = true;
+    private static Action _onSyncNeeded;
+
+    public static void SetHookContext(IntPtr selfHwnd, bool onlyWhenActive, Action onSyncNeeded) {
+        _selfHwndRef = selfHwnd;
+        _onlyWhenActive = onlyWhenActive;
+        _onSyncNeeded = onSyncNeeded;
+    }
+
+    public static void SetTrackedTarget(IntPtr targetHwnd) {
+        _trackedTargetHwnd = targetHwnd;
+    }
+
+    public static void SetOnlyWhenActive(bool onlyWhenActive) {
+        _onlyWhenActive = onlyWhenActive;
+    }
+
+    public static void StartEventHooks() {
+        if (_hookProc != null) return;
+        _hookProc = new WinEventDelegate(OnWinEvent);
+        uint flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        _hookForeground = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, IntPtr.Zero, _hookProc, 0, 0, flags);
+        _hookMinimize   = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, IntPtr.Zero, _hookProc, 0, 0, flags);
+        _hookLocation   = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, IntPtr.Zero, _hookProc, 0, 0, flags);
+    }
+
+    public static void StopEventHooks() {
+        if (_hookForeground != IntPtr.Zero) { UnhookWinEvent(_hookForeground); _hookForeground = IntPtr.Zero; }
+        if (_hookMinimize   != IntPtr.Zero) { UnhookWinEvent(_hookMinimize);   _hookMinimize   = IntPtr.Zero; }
+        if (_hookLocation   != IntPtr.Zero) { UnhookWinEvent(_hookLocation);   _hookLocation   = IntPtr.Zero; }
+        _onSyncNeeded = null;
+        _hookProc = null;
+    }
+
+    private static void OnWinEvent(
+        IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
+        int idObject, int idChild, uint dwEventThread, uint dwmsEventTime) {
+        if (eventType == EVENT_SYSTEM_MINIMIZESTART) {
+            if (hwnd == _trackedTargetHwnd && _selfHwndRef != IntPtr.Zero) {
+                // 0ms hide the exact instant Minimize starts!
+                HideOverlay(_selfHwndRef);
+            }
+            return;
+        }
+        if (eventType == EVENT_SYSTEM_MINIMIZEEND) {
+            if (hwnd == _trackedTargetHwnd) {
+                var cb = _onSyncNeeded;
+                if (cb != null) cb();
+            }
+            return;
+        }
+        if (eventType == EVENT_SYSTEM_FOREGROUND) {
+            if (_onlyWhenActive && hwnd != _trackedTargetHwnd && hwnd != _selfHwndRef && _selfHwndRef != IntPtr.Zero) {
+                string pName = GetProcessName(hwnd);
+                if (pName.IndexOf("antigravity", StringComparison.OrdinalIgnoreCase) < 0) {
+                    HideOverlay(_selfHwndRef);
+                }
+            }
+            var cb = _onSyncNeeded;
+            if (cb != null) cb();
+            return;
+        }
+        if (eventType == EVENT_OBJECT_LOCATIONCHANGE) {
+            if (hwnd == _trackedTargetHwnd && idObject == OBJID_WINDOW && idChild == CHILDID_SELF) {
+                RECT r;
+                if (IsIconic(hwnd) || (TryGetWindowBounds(hwnd, out r) && (r.Left <= -10000 || r.Top <= -10000))) {
+                    HideOverlay(_selfHwndRef);
+                    return;
+                }
+                var cb = _onSyncNeeded;
+                if (cb != null) cb();
+            }
+        }
+    }
+
     [DllImport("user32.dll")]
     public static extern IntPtr GetForegroundWindow();
 
@@ -1037,6 +1139,10 @@ $window.Add_SourceInitialized({
   $script:SelfHwnd = $helper.Handle
   $ex = [PulseNative]::GetWindowLong($script:SelfHwnd, [PulseNative]::GWL_EXSTYLE)
   [void][PulseNative]::SetWindowLong($script:SelfHwnd, [PulseNative]::GWL_EXSTYLE, ($ex -bor [PulseNative]::WS_EX_TOOLWINDOW -bor [PulseNative]::WS_EX_NOACTIVATE))
+
+  $syncAction = [Action]{ Update-WindowPosition }
+  [PulseNative]::SetHookContext($script:SelfHwnd, [bool]$script:Prefs.onlyWhenAntigravityActive, $syncAction)
+  [PulseNative]::StartEventHooks()
 })
 
 # Drag support when unlocked (or holding Alt + drag anytime)
@@ -1133,6 +1239,7 @@ $miRefresh.Add_Click({
 $miOnlyAgy = New-Object System.Windows.Controls.MenuItem -Property @{ Header = '仅在 Antigravity 前台显示'; IsCheckable = $true; IsChecked = $script:Prefs.onlyWhenAntigravityActive }
 $miOnlyAgy.Add_Click({
   $script:Prefs.onlyWhenAntigravityActive = [bool]$miOnlyAgy.IsChecked
+  [PulseNative]::SetOnlyWhenActive([bool]$script:Prefs.onlyWhenAntigravityActive)
   Save-Prefs
 })
 
@@ -1334,8 +1441,19 @@ function Update-HudText {
 }
 
 $script:TrackTickCount = 0
+$script:InPositionUpdate = $false
 
 function Update-WindowPosition {
+  if ($script:InPositionUpdate) { return }
+  $script:InPositionUpdate = $true
+  try {
+    Update-WindowPositionCore
+  } finally {
+    $script:InPositionUpdate = $false
+  }
+}
+
+function Update-WindowPositionCore {
   $script:TrackTickCount++
 
   # Consume async quota result immediately when background thread completes
@@ -1361,6 +1479,7 @@ function Update-WindowPosition {
   $isAntigravity = ($procName -match 'antigravity') -or ($title -match 'Antigravity')
 
   if ($isAntigravity -and -not [PulseNative]::IsIconic($fg)) {
+    [PulseNative]::SetTrackedTarget($fg)
     if ($title -and ($title -ne $script:LastWindowTitle)) {
       $script:LastWindowTitle = $title
       if ($null -eq $script:PinnedConversationId) {
@@ -1453,6 +1572,7 @@ $window.Add_Loaded({
 })
 
 $window.Add_Closed({
+  [PulseNative]::StopEventHooks()
   $trackTimer.Stop()
   $contextTimer.Stop()
   $quotaTimer.Stop()
