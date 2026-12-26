@@ -1,11 +1,12 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-  Antigravity Pulse — Minimalist Always-on-Top Floating Top-Bar HUD for Windows.
+  Antigravity Pulse — Minimalist Ring-Based Floating Top-Bar HUD for Windows.
 .DESCRIPTION
-  Docks a translucent floating pill into the empty top bar of Google Antigravity App,
-  displaying live context window usage, prompt cache hit rate, and model quota without
-  requiring any clicks. Automatically hides when Antigravity is not focused.
+  Docks a sleek translucent glass pill into the empty top bar of Google Antigravity App:
+  - Context ring showing live context window usage & prompt cache hit rate
+  - Concentric quota rings: outer ring = 5-hour limit, inner ring = weekly limit
+  Automatically hides when Antigravity is not focused and never steals keyboard focus.
 #>
 
 Set-StrictMode -Version Latest
@@ -136,11 +137,46 @@ function Save-Prefs {
 Load-Prefs
 
 # ---------------------------------------------------------------------------
+# Vector Arc Geometry Helper (crisp round-capped circular rings)
+# ---------------------------------------------------------------------------
+function New-RingArcGeometry([double]$cx, [double]$cy, [double]$radius, [double]$percent) {
+  $pct = [Math]::Max(0.0, [Math]::Min(100.0, $percent))
+  if ($pct -le 0.05) {
+    return $null
+  }
+  $angleDeg = if ($pct -ge 99.9) { 359.85 } else { ($pct / 100.0) * 360.0 }
+  $angleRad = ($angleDeg - 90.0) * [Math]::PI / 180.0
+
+  $startPt = New-Object System.Windows.Point($cx, ($cy - $radius))
+  $endPt   = New-Object System.Windows.Point(($cx + $radius * [Math]::Cos($angleRad)), ($cy + $radius * [Math]::Sin($angleRad)))
+  $isLarge = ($angleDeg -gt 180.0)
+
+  $arc = New-Object System.Windows.Media.ArcSegment(
+    $endPt,
+    (New-Object System.Windows.Size($radius, $radius)),
+    0.0,
+    $isLarge,
+    [System.Windows.Media.SweepDirection]::Clockwise,
+    $true
+  )
+
+  $fig = New-Object System.Windows.Media.PathFigure
+  $fig.StartPoint = $startPt
+  $fig.IsClosed = $false
+  [void]$fig.Segments.Add($arc)
+
+  $geo = New-Object System.Windows.Media.PathGeometry
+  [void]$geo.Figures.Add($fig)
+  $geo.Freeze()
+  return $geo
+}
+
+# ---------------------------------------------------------------------------
 # Data Readers: Local transcript.jsonl (Context) + Official `agy usage --json`
 # ---------------------------------------------------------------------------
 function Format-Tokens([double]$n) {
   if ($n -ge 1000000) { return ('{0:N2}M' -f ($n / 1000000.0)) }
-  if ($n -ge 1000)    { return ('{0:N1}K' -f ($n / 1000.0)) }
+  if ($n -ge 1000)    { return ('{0:N0}K' -f ($n / 1000.0)) }
   return [string][int]$n
 }
 
@@ -201,7 +237,6 @@ function Read-ContextSnapshot {
   $turns = 0
 
   try {
-    # Open with FileShare.ReadWrite so we never block Antigravity from writing
     $fs = New-Object System.IO.FileStream($latestFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
     $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
     try {
@@ -279,8 +314,8 @@ function Format-Countdown([string]$iso) {
     $d = [int][Math]::Floor($totalMins / 1440)
     $h = [int][Math]::Floor(($totalMins % 1440) / 60)
     $m = $totalMins % 60
-    if ($d -gt 0) { return "${d}d${h}h" }
-    if ($h -gt 0) { return "${h}h${m}m" }
+    if ($d -gt 0) { return "${d}d ${h}h" }
+    if ($h -gt 0) { return "${h}h ${m}m" }
     return "${m}m"
   } catch {
     return ''
@@ -290,7 +325,7 @@ function Format-Countdown([string]$iso) {
 function Format-BucketShortLabel([string]$id, [string]$group) {
   $lower = ("$group $id").ToLowerInvariant()
   if ($lower -match '5h|5_hour|five_hour') { return '5h' }
-  if ($lower -match '7d|7_day|week')       { return '7d' }
+  if ($lower -match '7d|7_day|week')       { return '周' }
   if ($lower -match '24h|daily')           { return '24h' }
   if ($id) { return $id }
   return '额度'
@@ -298,12 +333,12 @@ function Format-BucketShortLabel([string]$id, [string]$group) {
 
 # Background quota fetcher (runs asynchronously via Runspace so UI never blocks)
 $script:QuotaState = [hashtable]::Synchronized(@{
-  Status      = 'loading'   # loading | ok | cli_missing | not_logged_in | error
-  Buckets     = @()
-  PlanName    = ''
-  FetchedAt   = $null
-  ErrorMsg    = ''
-  InFlight    = $false
+  Status    = 'loading'
+  Buckets   = @()
+  PlanName  = ''
+  FetchedAt = $null
+  ErrorMsg  = ''
+  InFlight  = $false
 })
 
 function Start-QuotaFetchAsync {
@@ -404,21 +439,6 @@ function Start-QuotaFetchAsync {
         }
       }
 
-      if ($parsedBuckets.Count -eq 0 -and $null -ne $data.PSObject.Properties['buckets'] -and $data.buckets) {
-        foreach ($b in @($data.buckets)) {
-          if ($null -eq $b.PSObject.Properties['remaining_fraction']) { continue }
-          $frac = [Math]::Max(0.0, [Math]::Min(1.0, [double]$b.remaining_fraction))
-          $bid = if ($b.id) { [string]$b.id } else { 'quota' }
-          $rt = if ($b.reset_time) { [string]$b.reset_time } else { '' }
-          [void]$parsedBuckets.Add(@{
-            Id        = $bid
-            Group     = ''
-            Pct       = [Math]::Round($frac * 100.0, 1)
-            ResetTime = $rt
-          })
-        }
-      }
-
       $state.PlanName = $plan
       $state.Buckets = @($parsedBuckets)
       $state.Status = 'ok'
@@ -436,7 +456,7 @@ function Start-QuotaFetchAsync {
 }
 
 # ---------------------------------------------------------------------------
-# WPF Floating Glass Pill UI
+# WPF Ring-Based Floating Glass Pill UI
 # ---------------------------------------------------------------------------
 [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -452,22 +472,20 @@ function Start-QuotaFetchAsync {
         SnapsToDevicePixels="True"
         UseLayoutRounding="True">
   <Border x:Name="PillBorder"
-          CornerRadius="13"
-          Background="#EA161B22"
-          BorderBrush="#2CFFFFFF"
+          CornerRadius="15"
+          Background="#EC14181F"
+          BorderBrush="#24FFFFFF"
           BorderThickness="1"
-          Padding="10,4,7,4"
-          Height="26"
+          Padding="10,0,7,0"
+          Height="30"
           Margin="4">
     <Border.Effect>
-      <DropShadowEffect BlurRadius="10" ShadowDepth="2" Opacity="0.45" Color="#000000"/>
+      <DropShadowEffect BlurRadius="12" ShadowDepth="2" Opacity="0.42" Color="#000000"/>
     </Border.Effect>
 
     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-      <!-- Live status dot -->
-      <Ellipse x:Name="LiveDot" Width="6" Height="6" Fill="#34D399" VerticalAlignment="Center" Margin="0,0,6,0"/>
-
-      <!-- Active model -->
+      <!-- Live status dot + active model -->
+      <Ellipse x:Name="LiveDot" Width="5.5" Height="5.5" Fill="#34D399" VerticalAlignment="Center" Margin="0,0,6,0"/>
       <TextBlock x:Name="TxtModel"
                  Text="Neon"
                  Foreground="#E6EDF3"
@@ -477,100 +495,99 @@ function Start-QuotaFetchAsync {
                  VerticalAlignment="Center"/>
 
       <!-- Divider -->
-      <Border Width="1" Height="11" Background="#24FFFFFF" Margin="8,0,8,0" VerticalAlignment="Center"/>
+      <Border Width="1" Height="13" Background="#1FFFFFFF" Margin="9,0,9,0" VerticalAlignment="Center"/>
 
-      <!-- Context section -->
-      <TextBlock Text="上下文"
-                 Foreground="#8B949E"
-                 FontFamily="Segoe UI Variable Text, Segoe UI"
-                 FontSize="10.5"
-                 VerticalAlignment="Center"
-                 Margin="0,0,5,0"/>
-      <Border Width="42" Height="5" CornerRadius="2.5" Background="#24FFFFFF" VerticalAlignment="Center" Margin="0,0,5,0" ClipToBounds="True">
-        <Border x:Name="CtxBar" HorizontalAlignment="Left" Width="4" Height="5" CornerRadius="2.5" Background="#34D399"/>
-      </Border>
+      <!-- Context Ring (20x20) + compact readout -->
+      <Canvas Width="20" Height="20" VerticalAlignment="Center" Margin="0,0,6,0">
+        <Ellipse Width="16" Height="16" Canvas.Left="2" Canvas.Top="2"
+                 Stroke="#22FFFFFF" StrokeThickness="2.5" Fill="Transparent"/>
+        <Path x:Name="CtxArc"
+              Stroke="#34D399"
+              StrokeThickness="2.5"
+              StrokeStartLineCap="Round"
+              StrokeEndLineCap="Round"/>
+      </Canvas>
       <TextBlock x:Name="TxtCtxPct"
-                 Text="0.0%"
+                 Text="0%"
                  Foreground="#34D399"
                  FontFamily="Cascadia Mono, Consolas"
-                 FontSize="10.5"
+                 FontSize="11"
                  FontWeight="SemiBold"
                  VerticalAlignment="Center"/>
       <TextBlock x:Name="TxtCtxDetail"
-                 Text=" (0K) · 缓存 —"
+                 Text=" · 0K"
                  Foreground="#8B949E"
                  FontFamily="Segoe UI Variable Text, Segoe UI"
                  FontSize="10.5"
                  VerticalAlignment="Center"/>
 
       <!-- Divider -->
-      <Border Width="1" Height="11" Background="#24FFFFFF" Margin="8,0,8,0" VerticalAlignment="Center"/>
+      <Border Width="1" Height="13" Background="#1FFFFFFF" Margin="9,0,9,0" VerticalAlignment="Center"/>
 
-      <!-- Quota section: 5h + Weekly for active model family -->
-      <TextBlock Text="5h"
-                 Foreground="#8B949E"
-                 FontFamily="Segoe UI Variable Text, Segoe UI"
-                 FontSize="10.5"
-                 VerticalAlignment="Center"
-                 Margin="0,0,4,0"/>
-      <Border x:Name="Quota5hTrack" Width="34" Height="5" CornerRadius="2.5" Background="#24FFFFFF" VerticalAlignment="Center" Margin="0,0,4,0" ClipToBounds="True">
-        <Border x:Name="Quota5hBar" HorizontalAlignment="Left" Width="0" Height="5" CornerRadius="2.5" Background="#34D399"/>
-      </Border>
-      <TextBlock x:Name="TxtQuota5h"
-                 Text="—"
-                 Foreground="#C9D1D9"
-                 FontFamily="Cascadia Mono, Consolas"
-                 FontSize="10.5"
-                 FontWeight="SemiBold"
-                 VerticalAlignment="Center"/>
-      <TextBlock x:Name="TxtQuota5hReset"
-                 Text=""
-                 Foreground="#6E7681"
-                 FontFamily="Segoe UI Variable Text, Segoe UI"
-                 FontSize="10"
-                 VerticalAlignment="Center"
-                 Margin="3,0,0,0"/>
+      <!-- Concentric Quota Rings (24x24): Outer = 5h, Inner = Weekly -->
+      <Canvas x:Name="QuotaRingCanvas" Width="24" Height="24" VerticalAlignment="Center" Margin="0,0,6,0">
+        <!-- Outer track (5h, R=10) -->
+        <Ellipse Width="20" Height="20" Canvas.Left="2" Canvas.Top="2"
+                 Stroke="#22FFFFFF" StrokeThickness="2.5" Fill="Transparent"/>
+        <!-- Outer arc (5h) -->
+        <Path x:Name="QuotaOuterArc"
+              Stroke="#38BDF8"
+              StrokeThickness="2.5"
+              StrokeStartLineCap="Round"
+              StrokeEndLineCap="Round"/>
+        <!-- Inner track (Weekly, R=6.1) -->
+        <Ellipse Width="12.2" Height="12.2" Canvas.Left="5.9" Canvas.Top="5.9"
+                 Stroke="#1EFFFFFF" StrokeThickness="2.3" Fill="Transparent"/>
+        <!-- Inner arc (Weekly) -->
+        <Path x:Name="QuotaInnerArc"
+              Stroke="#34D399"
+              StrokeThickness="2.3"
+              StrokeStartLineCap="Round"
+              StrokeEndLineCap="Round"/>
+      </Canvas>
 
-      <TextBlock x:Name="TxtQuotaSep"
-                 Text="·"
-                 Foreground="#484F58"
-                 FontSize="10.5"
-                 VerticalAlignment="Center"
-                 Margin="5,0,5,0"/>
+      <!-- Quota numbers (Outer 5h / Inner Weekly) -->
+      <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+        <TextBlock Text="5h "
+                   Foreground="#7D8590"
+                   FontFamily="Segoe UI Variable Text, Segoe UI"
+                   FontSize="10"
+                   VerticalAlignment="Center"/>
+        <TextBlock x:Name="TxtQuota5h"
+                   Text="—"
+                   Foreground="#38BDF8"
+                   FontFamily="Cascadia Mono, Consolas"
+                   FontSize="11"
+                   FontWeight="SemiBold"
+                   VerticalAlignment="Center"/>
+        <TextBlock x:Name="TxtQuotaSep"
+                   Text=" / "
+                   Foreground="#3D444D"
+                   FontSize="10.5"
+                   VerticalAlignment="Center"/>
+        <TextBlock x:Name="LblQuotaWk"
+                   Text="周 "
+                   Foreground="#7D8590"
+                   FontFamily="Segoe UI Variable Text, Segoe UI"
+                   FontSize="10"
+                   VerticalAlignment="Center"/>
+        <TextBlock x:Name="TxtQuotaWk"
+                   Text="—"
+                   Foreground="#34D399"
+                   FontFamily="Cascadia Mono, Consolas"
+                   FontSize="11"
+                   FontWeight="SemiBold"
+                   VerticalAlignment="Center"/>
+      </StackPanel>
 
-      <TextBlock x:Name="LblQuotaWk"
-                 Text="周"
-                 Foreground="#8B949E"
-                 FontFamily="Segoe UI Variable Text, Segoe UI"
-                 FontSize="10.5"
-                 VerticalAlignment="Center"
-                 Margin="0,0,4,0"/>
-      <Border x:Name="QuotaWkTrack" Width="34" Height="5" CornerRadius="2.5" Background="#24FFFFFF" VerticalAlignment="Center" Margin="0,0,4,0" ClipToBounds="True">
-        <Border x:Name="QuotaWkBar" HorizontalAlignment="Left" Width="0" Height="5" CornerRadius="2.5" Background="#38BDF8"/>
-      </Border>
-      <TextBlock x:Name="TxtQuotaWk"
-                 Text="—"
-                 Foreground="#C9D1D9"
-                 FontFamily="Cascadia Mono, Consolas"
-                 FontSize="10.5"
-                 FontWeight="SemiBold"
-                 VerticalAlignment="Center"/>
-      <TextBlock x:Name="TxtQuotaWkReset"
-                 Text=""
-                 Foreground="#6E7681"
-                 FontFamily="Segoe UI Variable Text, Segoe UI"
-                 FontSize="10"
-                 VerticalAlignment="Center"
-                 Margin="3,0,0,0"/>
-
-      <!-- Refresh icon button -->
+      <!-- Refresh button -->
       <Button x:Name="BtnRefresh"
               Content="↻"
               ToolTip="刷新额度 (右键查看更多选项)"
               Width="18" Height="18"
               Margin="6,0,0,0"
               Padding="0"
-              Foreground="#8B949E"
+              Foreground="#6E7681"
               Background="Transparent"
               BorderThickness="0"
               FontSize="11.5"
@@ -587,7 +604,7 @@ function Start-QuotaFetchAsync {
                   </Border>
                   <ControlTemplate.Triggers>
                     <Trigger Property="IsMouseOver" Value="True">
-                      <Setter TargetName="bg" Property="Background" Value="#22FFFFFF"/>
+                      <Setter TargetName="bg" Property="Background" Value="#20FFFFFF"/>
                       <Setter Property="Foreground" Value="#FFFFFF"/>
                     </Trigger>
                   </ControlTemplate.Triggers>
@@ -608,28 +625,24 @@ $window = [Windows.Markup.XamlReader]::Load($reader)
 $PillBorder      = $window.FindName('PillBorder')
 $LiveDot         = $window.FindName('LiveDot')
 $TxtModel        = $window.FindName('TxtModel')
-$CtxBar          = $window.FindName('CtxBar')
+$CtxArc          = $window.FindName('CtxArc')
 $TxtCtxPct       = $window.FindName('TxtCtxPct')
 $TxtCtxDetail    = $window.FindName('TxtCtxDetail')
-$Quota5hTrack    = $window.FindName('Quota5hTrack')
-$Quota5hBar      = $window.FindName('Quota5hBar')
+$QuotaRingCanvas = $window.FindName('QuotaRingCanvas')
+$QuotaOuterArc   = $window.FindName('QuotaOuterArc')
+$QuotaInnerArc   = $window.FindName('QuotaInnerArc')
 $TxtQuota5h      = $window.FindName('TxtQuota5h')
-$TxtQuota5hReset = $window.FindName('TxtQuota5hReset')
 $TxtQuotaSep     = $window.FindName('TxtQuotaSep')
 $LblQuotaWk      = $window.FindName('LblQuotaWk')
-$QuotaWkTrack    = $window.FindName('QuotaWkTrack')
-$QuotaWkBar      = $window.FindName('QuotaWkBar')
 $TxtQuotaWk      = $window.FindName('TxtQuotaWk')
-$TxtQuotaWkReset = $window.FindName('TxtQuotaWkReset')
 $BtnRefresh      = $window.FindName('BtnRefresh')
 
 $brushConverter = New-Object System.Windows.Media.BrushConverter
 $BrushGood   = $brushConverter.ConvertFromString('#34D399')
-$BrushBlue   = $brushConverter.ConvertFromString('#38BDF8')
+$BrushCyan   = $brushConverter.ConvertFromString('#38BDF8')
 $BrushWarn   = $brushConverter.ConvertFromString('#FBBF24')
 $BrushDanger = $brushConverter.ConvertFromString('#FB7185')
 $BrushMuted  = $brushConverter.ConvertFromString('#8B949E')
-$BrushText   = $brushConverter.ConvertFromString('#C9D1D9')
 
 function Get-ContextBrush([double]$pct) {
   if ($pct -ge 85) { return $BrushDanger }
@@ -637,7 +650,13 @@ function Get-ContextBrush([double]$pct) {
   return $BrushGood
 }
 
-function Get-QuotaBrush([double]$pct) {
+function Get-OuterQuotaBrush([double]$pct) {
+  if ($pct -le 15) { return $BrushDanger }
+  if ($pct -le 40) { return $BrushWarn }
+  return $BrushCyan
+}
+
+function Get-InnerQuotaBrush([double]$pct) {
   if ($pct -le 15) { return $BrushDanger }
   if ($pct -le 40) { return $BrushWarn }
   return $BrushGood
@@ -669,8 +688,9 @@ $PillBorder.Add_MouseLeftButtonDown({
       }
     } catch {}
   } elseif ($script:QuotaState.Status -eq 'not_logged_in') {
-    # Clicking pill when login is needed opens a terminal with `agy`
-    Start-Process 'powershell.exe' -ArgumentList '-NoExit', '-Command', 'agy'
+    $b = Find-AgyBinary
+    $cmd = if ($b) { "& `"$b`"" } else { 'agy' }
+    Start-Process 'powershell.exe' -ArgumentList '-NoExit', '-Command', $cmd
   }
 })
 
@@ -679,7 +699,6 @@ $BtnRefresh.Add_Click({
   Start-QuotaFetchAsync
 })
 
-# Context Menu (shared actions with System Tray)
 function Set-AutoStart([bool]$enable) {
   if ($enable) {
     $vbsPath = Join-Path $PSScriptRoot 'Launch-PulseHUD.vbs'
@@ -751,10 +770,12 @@ $bmp = New-Object System.Drawing.Bitmap(16, 16)
 $g = [System.Drawing.Graphics]::FromImage($bmp)
 $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
 $g.Clear([System.Drawing.Color]::Transparent)
-$bgBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 22, 27, 34))
+$bgBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 20, 24, 31))
 $g.FillEllipse($bgBrush, 1, 1, 14, 14)
+$ringPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 56, 189, 248), 2.0)
+$g.DrawEllipse($ringPen, 2.5, 2.5, 11, 11)
 $dotBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 52, 211, 153))
-$g.FillEllipse($dotBrush, 4, 4, 8, 8)
+$g.FillEllipse($dotBrush, 5.5, 5.5, 5, 5)
 $g.Dispose()
 $script:TrayIcon.Icon = [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
 $script:TrayIcon.Text = 'Antigravity Pulse HUD'
@@ -781,24 +802,26 @@ function Update-HudText {
     $TxtModel.Text = $ctx.ModelLabel
     $pct = [double]$ctx.UsagePercent
     $ctxBrush = Get-ContextBrush $pct
-    $TxtCtxPct.Text = ('{0:N1}%' -f $pct)
+    $CtxArc.Stroke = $ctxBrush
+    $CtxArc.Data = New-RingArcGeometry 10.0 10.0 8.0 ([Math]::Max($pct, 1.5))
+
+    $TxtCtxPct.Text = ('{0:N0}%' -f $pct)
     $TxtCtxPct.Foreground = $ctxBrush
-    $CtxBar.Background = $ctxBrush
-    $CtxBar.Width = [Math]::Max(2.0, [Math]::Min(42.0, 42.0 * ($pct / 100.0)))
 
     $tokStr = Format-Tokens $ctx.ActiveTokens
     $winStr = Format-Tokens $ctx.ContextWindow
-    $cacheStr = if ($null -ne $ctx.CacheHitRate) { "缓存 $($ctx.CacheHitRate)%" } else { '缓存 —' }
-    $TxtCtxDetail.Text = " ($tokStr) · $cacheStr"
+    $cachePart = if ($null -ne $ctx.CacheHitRate) { " · 缓存 $($ctx.CacheHitRate)%" } else { '' }
+    $TxtCtxDetail.Text = " · $tokStr$cachePart"
+
     $tooltipLines.Add("模型: $($ctx.ModelLabel)")
-    $tooltipLines.Add("上下文: $tokStr / $winStr ($($pct)%) · $cacheStr · $($ctx.Turns) 轮")
+    $tooltipLines.Add("上下文: $tokStr / $winStr ($($pct)%)$cachePart · $($ctx.Turns) 轮")
   } else {
     $LiveDot.Fill = $BrushMuted
     $TxtModel.Text = 'Idle'
+    $CtxArc.Data = $null
     $TxtCtxPct.Text = '0%'
     $TxtCtxPct.Foreground = $BrushMuted
-    $CtxBar.Width = 0
-    $TxtCtxDetail.Text = ' (等待会话)'
+    $TxtCtxDetail.Text = ' · 等待会话'
     $tooltipLines.Add('上下文: 暂无本地对话日志')
   }
 
@@ -819,43 +842,37 @@ function Update-HudText {
     $bWk = $familyBuckets | Where-Object { ([string]$_.Id).ToLowerInvariant() -match 'week|7d' } | Select-Object -First 1
     if (-not $b5h) { $b5h = $familyBuckets | Select-Object -First 1 }
 
-    # 5h bucket
-    $Quota5hTrack.Visibility = [System.Windows.Visibility]::Visible
+    $QuotaRingCanvas.Visibility = [System.Windows.Visibility]::Visible
+
+    # Outer ring = 5-hour quota (center 12,12; radius 10.0)
     $p5 = [double]$b5h.Pct
-    $br5 = Get-QuotaBrush $p5
-    $Quota5hBar.Background = $br5
-    $Quota5hBar.Width = [Math]::Max(2.0, [Math]::Min(34.0, 34.0 * ($p5 / 100.0)))
+    $br5 = Get-OuterQuotaBrush $p5
+    $QuotaOuterArc.Stroke = $br5
+    $QuotaOuterArc.Data = New-RingArcGeometry 12.0 12.0 10.0 $p5
     $TxtQuota5h.Text = "$([int][Math]::Round($p5))%"
     $TxtQuota5h.Foreground = $br5
-    $cd5 = Format-Countdown $b5h.ResetTime
-    $TxtQuota5hReset.Text = if ($cd5) { "($cd5)" } else { '' }
 
-    # Weekly bucket
+    # Inner ring = Weekly quota (center 12,12; radius 6.1)
     if ($null -ne $bWk) {
       $TxtQuotaSep.Visibility = [System.Windows.Visibility]::Visible
-      $LblQuotaWk.Visibility = [System.Windows.Visibility]::Visible
-      $QuotaWkTrack.Visibility = [System.Windows.Visibility]::Visible
-      $TxtQuotaWk.Visibility = [System.Windows.Visibility]::Visible
-      $TxtQuotaWkReset.Visibility = [System.Windows.Visibility]::Visible
+      $LblQuotaWk.Visibility  = [System.Windows.Visibility]::Visible
+      $TxtQuotaWk.Visibility  = [System.Windows.Visibility]::Visible
 
       $pw = [double]$bWk.Pct
-      $brw = Get-QuotaBrush $pw
-      $QuotaWkBar.Background = $brw
-      $QuotaWkBar.Width = [Math]::Max(2.0, [Math]::Min(34.0, 34.0 * ($pw / 100.0)))
+      $brw = Get-InnerQuotaBrush $pw
+      $QuotaInnerArc.Stroke = $brw
+      $QuotaInnerArc.Data = New-RingArcGeometry 12.0 12.0 6.1 $pw
       $TxtQuotaWk.Text = "$([int][Math]::Round($pw))%"
       $TxtQuotaWk.Foreground = $brw
-      $cdw = Format-Countdown $bWk.ResetTime
-      $TxtQuotaWkReset.Text = if ($cdw) { "($cdw)" } else { '' }
     } else {
+      $QuotaInnerArc.Data = $null
       $TxtQuotaSep.Visibility = [System.Windows.Visibility]::Collapsed
-      $LblQuotaWk.Visibility = [System.Windows.Visibility]::Collapsed
-      $QuotaWkTrack.Visibility = [System.Windows.Visibility]::Collapsed
-      $TxtQuotaWk.Visibility = [System.Windows.Visibility]::Collapsed
-      $TxtQuotaWkReset.Visibility = [System.Windows.Visibility]::Collapsed
+      $LblQuotaWk.Visibility  = [System.Windows.Visibility]::Collapsed
+      $TxtQuotaWk.Visibility  = [System.Windows.Visibility]::Collapsed
     }
 
     $tooltipLines.Add('')
-    $tooltipLines.Add('全部模型额度明细:')
+    $tooltipLines.Add('同心圆图例: 外圈 = 5h 额度 · 内圈 = 周额度')
     foreach ($b in $qs.Buckets) {
       $grp = if ($b.Group) { "$($b.Group) · " } else { '' }
       $bl = Format-BucketShortLabel $b.Id $b.Group
@@ -864,44 +881,40 @@ function Update-HudText {
       $tooltipLines.Add("  • $grp$bl : $($b.Pct)%$bcdTxt")
     }
   } else {
-    $Quota5hTrack.Visibility = [System.Windows.Visibility]::Collapsed
-    $TxtQuota5hReset.Text = ''
+    $QuotaOuterArc.Data = $null
+    $QuotaInnerArc.Data = $null
     $TxtQuotaSep.Visibility = [System.Windows.Visibility]::Collapsed
-    $LblQuotaWk.Visibility = [System.Windows.Visibility]::Collapsed
-    $QuotaWkTrack.Visibility = [System.Windows.Visibility]::Collapsed
-    $TxtQuotaWk.Visibility = [System.Windows.Visibility]::Collapsed
-    $TxtQuotaWkReset.Visibility = [System.Windows.Visibility]::Collapsed
+    $LblQuotaWk.Visibility  = [System.Windows.Visibility]::Collapsed
+    $TxtQuotaWk.Visibility  = [System.Windows.Visibility]::Collapsed
 
     if ($qs.Status -eq 'ok') {
-      $TxtQuota5h.Text = if ($qs.PlanName) { $qs.PlanName } else { '共享/按量' }
-      $TxtQuota5h.Foreground = $BrushBlue
+      $TxtQuota5h.Text = if ($qs.PlanName) { $qs.PlanName } else { '共享' }
+      $TxtQuota5h.Foreground = $BrushCyan
     } elseif ($qs.Status -eq 'not_logged_in') {
-      $TxtQuota5h.Text = '点此登录 agy'
+      $TxtQuota5h.Text = '需登录'
       $TxtQuota5h.Foreground = $BrushWarn
       $tooltipLines.Add('额度: 请在终端运行 agy 登录 Google 账号')
     } elseif ($qs.Status -eq 'cli_missing') {
       $TxtQuota5h.Text = '未装 agy'
       $TxtQuota5h.Foreground = $BrushMuted
     } elseif ($qs.Status -eq 'loading') {
-      $TxtQuota5h.Text = '加载中…'
+      $TxtQuota5h.Text = '…'
       $TxtQuota5h.Foreground = $BrushMuted
     } else {
-      $TxtQuota5h.Text = '刷新失败'
+      $TxtQuota5h.Text = '错误'
       $TxtQuota5h.Foreground = $BrushDanger
       if ($qs.ErrorMsg) { $tooltipLines.Add("额度错误: $($qs.ErrorMsg)") }
     }
   }
 
   $tooltipLines.Add('')
-  $tooltipLines.Add('提示: 右键菜单可解锁拖动 / 切换始终显示 / 开机自启')
+  $tooltipLines.Add('提示: Alt+拖动可调整位置 · 右键可开启开机自启')
   $PillBorder.ToolTip = ($tooltipLines -join "`n")
 }
 
 function Update-WindowPosition {
   $fg = [PulseWin32]::GetForegroundWindow()
   if ($fg -eq [IntPtr]::Zero) { return }
-
-  # Don't hide while user interacts with our own HUD / context menu
   if ($fg -eq $script:SelfHwnd) { return }
 
   $procName = [PulseWin32]::GetProcessName($fg)
@@ -929,14 +942,13 @@ function Update-WindowPosition {
         $window.Visibility = [System.Windows.Visibility]::Visible
       }
 
-      $pillW = if ($window.ActualWidth -gt 0) { $window.ActualWidth } else { 360.0 }
+      $pillW = if ($window.ActualWidth -gt 0) { $window.ActualWidth } else { 320.0 }
       if ($null -ne $script:Prefs.customOffsetX -and $null -ne $script:Prefs.customOffsetY) {
         $targetLeft = $winLeft + [double]$script:Prefs.customOffsetX
         $targetTop = $winTop + [double]$script:Prefs.customOffsetY
       } else {
-        # Dock centered right inside Antigravity's empty top bar
         $targetLeft = $winLeft + (($winWidth - $pillW) / 2.0)
-        $targetTop = $winTop + 3.0
+        $targetTop = $winTop + 1.0
       }
 
       if ([Math]::Abs($window.Left - $targetLeft) -gt 0.5) { $window.Left = $targetLeft }
@@ -955,7 +967,6 @@ function Update-WindowPosition {
   }
 }
 
-# Timers
 $trackTimer = New-Object System.Windows.Threading.DispatcherTimer
 $trackTimer.Interval = [TimeSpan]::FromMilliseconds(120)
 $trackTimer.Add_Tick({ Update-WindowPosition })
@@ -969,10 +980,9 @@ $quotaTimer.Interval = [TimeSpan]::FromMinutes(5)
 $quotaTimer.Add_Tick({ Start-QuotaFetchAsync })
 
 $window.Add_Loaded({
-  # Default position at top-center of primary screen before first lock-on
   $wa = [System.Windows.SystemParameters]::WorkArea
   $window.Left = ($wa.Width - $window.ActualWidth) / 2.0
-  $window.Top = 6.0
+  $window.Top = 4.0
 
   Update-HudText
   Start-QuotaFetchAsync
