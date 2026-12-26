@@ -113,6 +113,81 @@ $script:Prefs = [ordered]@{
   dragUnlocked              = $false
 }
 
+# Active conversation tracking state
+$script:PinnedConversationId = $null
+$script:LastWindowTitle      = ''
+$script:TitleToIdMap         = @{}
+$script:TitleMapFetchedAt    = [DateTime]::MinValue
+$script:RecentConversations  = @()
+
+function Refresh-ConversationTitleMap([bool]$force = $false) {
+  $addr = $env:ANTIGRAVITY_LS_ADDRESS
+  $csrf = $env:ANTIGRAVITY_CSRF_TOKEN
+  if ([string]::IsNullOrWhiteSpace($addr) -or [string]::IsNullOrWhiteSpace($csrf)) {
+    return
+  }
+  if (-not $force -and (([DateTime]::UtcNow - $script:TitleMapFetchedAt).TotalSeconds -lt 15)) {
+    return
+  }
+  try {
+    $headers = @{
+      'Connect-Protocol-Version' = '1'
+      'x-antigravity-csrf-token' = $csrf
+    }
+    $resp = Invoke-RestMethod -Method Post `
+      -Uri "http://$addr/product.v1.ConversationService/ListConversations" `
+      -ContentType 'application/json' `
+      -Headers $headers `
+      -Body '{"pageSize":50,"includeArchived":false}' `
+      -TimeoutSec 3 `
+      -ErrorAction Stop
+    $map = @{}
+    if ($resp -and $resp.conversations) {
+      foreach ($c in @($resp.conversations)) {
+        $cid = [string]$c.id
+        if (-not $cid) { continue }
+        $t1 = if ($c.annotations -and $c.annotations.title) { ([string]$c.annotations.title).Trim() } else { '' }
+        $t2 = if ($c.state -and $c.state.summary) { ([string]$c.state.summary).Trim() } else { '' }
+        if ($t1) { $map[$t1.ToLowerInvariant()] = $cid }
+        if ($t2 -and -not $map.ContainsKey($t2.ToLowerInvariant())) { $map[$t2.ToLowerInvariant()] = $cid }
+      }
+    }
+    $script:TitleToIdMap = $map
+    $script:TitleMapFetchedAt = [DateTime]::UtcNow
+  } catch {}
+}
+
+function Resolve-ConversationIdByTitle([string]$winTitle) {
+  if ([string]::IsNullOrWhiteSpace($winTitle)) { return $null }
+  $clean = ($winTitle -replace '\s*[-—|]\s*Antigravity.*$', '').Trim()
+  if ([string]::IsNullOrWhiteSpace($clean) -or $clean -in @('Antigravity', 'Pulse', 'Settings', 'Plugins', 'New Conversation', '新建对话')) {
+    return $null
+  }
+  $key = $clean.ToLowerInvariant()
+
+  Refresh-ConversationTitleMap $false
+  if ($script:TitleToIdMap.ContainsKey($key)) {
+    return $script:TitleToIdMap[$key]
+  }
+  # Prefix / contains match for truncated titles
+  foreach ($k in $script:TitleToIdMap.Keys) {
+    if ($k.StartsWith($key) -or $key.StartsWith($k)) {
+      return $script:TitleToIdMap[$k]
+    }
+  }
+  # Retry once with forced refresh in case it's a newly created conversation
+  Refresh-ConversationTitleMap $true
+  if ($script:TitleToIdMap.ContainsKey($key)) {
+    return $script:TitleToIdMap[$key]
+  }
+  foreach ($k in $script:TitleToIdMap.Keys) {
+    if ($k.StartsWith($key) -or $key.StartsWith($k)) {
+      return $script:TitleToIdMap[$k]
+    }
+  }
+  return $null
+}
+
 function Load-Prefs {
   if (Test-Path $script:PrefsPath) {
     try {
@@ -202,45 +277,33 @@ function Resolve-ModelMeta([string]$raw) {
   return @{ Label = $raw; Window = 1000000 }
 }
 
-function Read-ContextSnapshot {
-  $brainDir = if ($env:ANTIGRAVITY_BRAIN_DIR) { $env:ANTIGRAVITY_BRAIN_DIR } else { Join-Path $env:USERPROFILE '.gemini\antigravity\brain' }
-  if (-not (Test-Path $brainDir)) {
-    return @{ Available = $false }
-  }
-
-  $latestFile = $null
-  $latestMtime = [DateTime]::MinValue
-
-  try {
-    foreach ($dir in [System.IO.Directory]::EnumerateDirectories($brainDir)) {
-      $tp = Join-Path $dir '.system_generated\logs\transcript.jsonl'
-      if ([System.IO.File]::Exists($tp)) {
-        $wt = [System.IO.File]::GetLastWriteTimeUtc($tp)
-        if ($wt -gt $latestMtime) {
-          $latestMtime = $wt
-          $latestFile = $tp
-        }
-      }
-    }
-  } catch {
-    return @{ Available = $false }
-  }
-
-  if (-not $latestFile) {
-    return @{ Available = $false }
-  }
-
+function Parse-SingleTranscript([string]$id, [string]$filePath) {
   $model = ''
   $inputTok = 0.0
   $cacheTok = 0.0
   $outputTok = 0.0
   $turns = 0
+  $firstPrompt = ''
 
   try {
-    $fs = New-Object System.IO.FileStream($latestFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    $fs = New-Object System.IO.FileStream($filePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
     $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
     try {
       while (($line = $sr.ReadLine()) -ne $null) {
+        if (-not $firstPrompt -and $line.IndexOf('"USER_INPUT"') -ge 0) {
+          try {
+            $uObj = $line | ConvertFrom-Json
+            if ($uObj.type -eq 'USER_INPUT' -and $uObj.content) {
+              $rawContent = [string]$uObj.content
+              if ($rawContent -match '(?s)<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>') {
+                $rawContent = $Matches[1]
+              }
+              $cleaned = (($rawContent -replace '<[^>]+>', ' ') -replace '\s+', ' ').Trim()
+              if ($cleaned.Length -gt 28) { $cleaned = $cleaned.Substring(0, 28) + '…' }
+              $firstPrompt = $cleaned
+            }
+          } catch {}
+        }
         if ($line.IndexOf('"PLANNER_RESPONSE"') -lt 0) { continue }
         try {
           $obj = $line | ConvertFrom-Json
@@ -262,7 +325,7 @@ function Read-ContextSnapshot {
       $fs.Dispose()
     }
   } catch {
-    return @{ Available = $false }
+    return $null
   }
 
   $meta = Resolve-ModelMeta $model
@@ -271,16 +334,101 @@ function Read-ContextSnapshot {
   $pct = if ($win -gt 0) { [Math]::Min(100.0, [Math]::Round(($active / $win) * 100.0, 1)) } else { 0.0 }
   $cacheRate = if ($active -gt 0) { [Math]::Round(($cacheTok / $active) * 100.0, 0) } else { $null }
 
-  return @{
-    Available     = $true
-    ModelLabel    = $meta.Label
-    ActiveTokens  = $active
-    ContextWindow = $win
-    UsagePercent  = $pct
-    CacheHitRate  = $cacheRate
-    Turns         = $turns
-    OutputTokens  = $outputTok
+  # Prefer official conversation title if known
+  $displayTitle = $firstPrompt
+  foreach ($k in $script:TitleToIdMap.Keys) {
+    if ($script:TitleToIdMap[$k] -eq $id) {
+      $displayTitle = $k
+      break
+    }
   }
+  if (-not $displayTitle) { $displayTitle = $id.Substring(0, [Math]::Min(8, $id.Length)) }
+
+  return @{
+    Available      = $true
+    ConversationId = $id
+    Title          = $displayTitle
+    ModelLabel     = $meta.Label
+    ActiveTokens   = $active
+    ContextWindow  = $win
+    UsagePercent   = $pct
+    CacheHitRate   = $cacheRate
+    Turns          = $turns
+    OutputTokens   = $outputTok
+  }
+}
+
+function Read-ContextSnapshot {
+  $brainDir = if ($env:ANTIGRAVITY_BRAIN_DIR) { $env:ANTIGRAVITY_BRAIN_DIR } else { Join-Path $env:USERPROFILE '.gemini\antigravity\brain' }
+  if (-not (Test-Path $brainDir)) {
+    return @{ Available = $false }
+  }
+
+  $allFiles = New-Object System.Collections.ArrayList
+  try {
+    foreach ($dir in [System.IO.Directory]::EnumerateDirectories($brainDir)) {
+      $tp = Join-Path $dir '.system_generated\logs\transcript.jsonl'
+      if ([System.IO.File]::Exists($tp)) {
+        [void]$allFiles.Add(@{
+          Id    = [System.IO.Path]::GetFileName($dir)
+          Path  = $tp
+          Mtime = [System.IO.File]::GetLastWriteTimeUtc($tp)
+        })
+      }
+    }
+  } catch {
+    return @{ Available = $false }
+  }
+
+  if ($allFiles.Count -eq 0) {
+    return @{ Available = $false }
+  }
+
+  $sorted = @($allFiles | Sort-Object { $_.Mtime } -Descending)
+
+  # Resolve target conversation:
+  # 1. User-pinned conversation
+  # 2. Active Antigravity window title match (instant switch on click!)
+  # 3. Most recently modified transcript.jsonl
+  $targetId = $script:PinnedConversationId
+  $matchedBy = if ($targetId) { '已固定' } else { '最新活跃' }
+
+  if (-not $targetId -and $script:LastWindowTitle) {
+    $byTitle = Resolve-ConversationIdByTitle $script:LastWindowTitle
+    if ($byTitle) {
+      $targetId = $byTitle
+      $matchedBy = '当前窗口'
+    }
+  }
+
+  $targetEntry = $null
+  if ($targetId) {
+    $targetEntry = $sorted | Where-Object { $_.Id -eq $targetId } | Select-Object -First 1
+  }
+  if (-not $targetEntry) {
+    $targetEntry = $sorted[0]
+    $matchedBy = '最新活跃'
+  }
+
+  # Refresh recent conversations list (top 8) for right-click switcher
+  $recentList = New-Object System.Collections.ArrayList
+  foreach ($item in ($sorted | Select-Object -First 8)) {
+    $parsedItem = Parse-SingleTranscript $item.Id $item.Path
+    if ($parsedItem) {
+      [void]$recentList.Add($parsedItem)
+    }
+  }
+  $script:RecentConversations = @($recentList)
+
+  $selected = $script:RecentConversations | Where-Object { $_.ConversationId -eq $targetEntry.Id } | Select-Object -First 1
+  if (-not $selected) {
+    $selected = Parse-SingleTranscript $targetEntry.Id $targetEntry.Path
+  }
+  if (-not $selected) {
+    return @{ Available = $false }
+  }
+  $selected.MatchedBy = $matchedBy
+  return $selected
 }
 
 function Find-AgyBinary {
@@ -753,6 +901,41 @@ $miAutoStart.Add_Click({ Set-AutoStart ([bool]$miAutoStart.IsChecked) })
 $miQuit = New-Object System.Windows.Controls.MenuItem -Property @{ Header = '✕ 退出 Antigravity Pulse' }
 $miQuit.Add_Click({ $window.Close() })
 
+$miSwitchConv = New-Object System.Windows.Controls.MenuItem -Property @{ Header = '💬 切换对话 (自动跟随)' }
+
+$ctxMenu.Add_Opened({
+  $miSwitchConv.Items.Clear()
+  $autoItem = New-Object System.Windows.Controls.MenuItem -Property @{
+    Header      = '✦ 自动跟随当前窗口 / 最新对话'
+    IsCheckable = $true
+    IsChecked   = ($null -eq $script:PinnedConversationId)
+  }
+  $autoItem.Add_Click({
+    $script:PinnedConversationId = $null
+    Update-HudText
+  })
+  [void]$miSwitchConv.Items.Add($autoItem)
+  [void]$miSwitchConv.Items.Add((New-Object System.Windows.Controls.Separator))
+
+  foreach ($c in @($script:RecentConversations)) {
+    $cid = $c.ConversationId
+    $lbl = "$($c.Title)  ($([int][Math]::Round([double]$c.UsagePercent))%)"
+    $item = New-Object System.Windows.Controls.MenuItem -Property @{
+      Header      = $lbl
+      IsCheckable = $true
+      IsChecked   = ($script:PinnedConversationId -eq $cid)
+      Tag         = $cid
+    }
+    $item.Add_Click({
+      param($sender, $args)
+      $script:PinnedConversationId = [string]$sender.Tag
+      Update-HudText
+    })
+    [void]$miSwitchConv.Items.Add($item)
+  }
+})
+
+[void]$ctxMenu.Items.Add($miSwitchConv)
 [void]$ctxMenu.Items.Add($miRefresh)
 [void]$ctxMenu.Items.Add($miLogin)
 [void]$ctxMenu.Items.Add((New-Object System.Windows.Controls.Separator))
@@ -813,6 +996,7 @@ function Update-HudText {
     $cachePart = if ($null -ne $ctx.CacheHitRate) { " · 缓存 $($ctx.CacheHitRate)%" } else { '' }
     $TxtCtxDetail.Text = " · $tokStr$cachePart"
 
+    $tooltipLines.Add("会话 ($($ctx.MatchedBy)): $($ctx.Title)")
     $tooltipLines.Add("模型: $($ctx.ModelLabel)")
     $tooltipLines.Add("上下文: $tokStr / $winStr ($($pct)%)$cachePart · $($ctx.Turns) 轮")
   } else {
@@ -922,6 +1106,12 @@ function Update-WindowPosition {
   $isAntigravity = ($procName -match 'antigravity') -or ($title -match 'Antigravity')
 
   if ($isAntigravity -and -not [PulseWin32]::IsIconic($fg)) {
+    if ($title -and ($title -ne $script:LastWindowTitle)) {
+      $script:LastWindowTitle = $title
+      if ($null -eq $script:PinnedConversationId) {
+        Update-HudText
+      }
+    }
     $rect = New-Object PulseWin32+RECT
     if ([PulseWin32]::TryGetWindowBounds($fg, [ref]$rect)) {
       $source = [System.Windows.PresentationSource]::FromVisual($window)
