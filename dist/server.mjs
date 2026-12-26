@@ -7254,6 +7254,7 @@ var require_dist = __commonJS({
 });
 
 // src/server.ts
+import { spawn } from "node:child_process";
 import fs3 from "node:fs";
 import path3 from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22186,7 +22187,56 @@ server.registerTool(
     };
   }
 );
+var hudProcess = null;
+function launchWindowsHudIfAvailable() {
+  if (process.platform !== "win32") return;
+  if (process.env.PULSE_DISABLE_HUD === "1") return;
+  const hudScript = path3.join(__dirname, "..", "hud", "AntigravityPulseHUD.ps1");
+  if (!fs3.existsSync(hudScript)) return;
+  try {
+    hudProcess = spawn(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        hudScript
+      ],
+      {
+        stdio: "ignore",
+        windowsHide: true,
+        env: process.env
+      }
+    );
+    hudProcess.unref();
+  } catch {
+    hudProcess = null;
+  }
+}
+function stopWindowsHud() {
+  if (hudProcess && !hudProcess.killed) {
+    try {
+      hudProcess.kill();
+    } catch {
+    }
+    hudProcess = null;
+  }
+}
 async function main() {
+  launchWindowsHudIfAvailable();
+  process.stdin.on("end", stopWindowsHud);
+  process.on("exit", stopWindowsHud);
+  process.on("SIGINT", () => {
+    stopWindowsHud();
+    process.exit(0);
+  });
+  process.on("SIGTERM", () => {
+    stopWindowsHud();
+    process.exit(0);
+  });
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

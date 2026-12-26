@@ -38,14 +38,14 @@
 irm https://antigravity.google/cli/install.ps1 | iex
 ```
 
-### 2. 克隆并启动顶部悬浮胶囊条
+### 2. 一键安装（推荐：跟随 Antigravity 自动启动与退出）
 ```powershell
 git clone https://github.com/1Whatiscode1/antigravity-pulse.git
 cd antigravity-pulse
-.\scripts\start-hud.ps1
+.\scripts\install.ps1
 ```
 
-也可以直接双击 `hud/Launch-PulseHUD.vbs` 无黑框静默启动。
+安装完成后，**以后每次打开 Antigravity App，插件都会自动在顶部栏拉起圆环悬浮条，关闭软件时自动退出**，无需手动启动；也可通过 `.\scripts\start-hud.ps1` 或双击 `hud/Launch-PulseHUD.vbs` 独立运行。
 
 ### 3. 常用操作
 - **悬停胶囊**：查看完整上下文明细与全部模型组（Gemini + Claude/GPT）的 5h / 周额度与重置倒计时。

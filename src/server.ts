@@ -1,3 +1,4 @@
+import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -173,7 +174,64 @@ server.registerTool(
   },
 );
 
+let hudProcess: ChildProcess | null = null;
+
+function launchWindowsHudIfAvailable(): void {
+  if (process.platform !== 'win32') return;
+  if (process.env.PULSE_DISABLE_HUD === '1') return;
+
+  const hudScript = path.join(__dirname, '..', 'hud', 'AntigravityPulseHUD.ps1');
+  if (!fs.existsSync(hudScript)) return;
+
+  try {
+    hudProcess = spawn(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-WindowStyle',
+        'Hidden',
+        '-File',
+        hudScript,
+      ],
+      {
+        stdio: 'ignore',
+        windowsHide: true,
+        env: process.env,
+      },
+    );
+    hudProcess.unref();
+  } catch {
+    hudProcess = null;
+  }
+}
+
+function stopWindowsHud(): void {
+  if (hudProcess && !hudProcess.killed) {
+    try {
+      hudProcess.kill();
+    } catch {
+      // ignore
+    }
+    hudProcess = null;
+  }
+}
+
 async function main() {
+  launchWindowsHudIfAvailable();
+
+  process.stdin.on('end', stopWindowsHud);
+  process.on('exit', stopWindowsHud);
+  process.on('SIGINT', () => {
+    stopWindowsHud();
+    process.exit(0);
+  });
+  process.on('SIGTERM', () => {
+    stopWindowsHud();
+    process.exit(0);
+  });
+
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }
