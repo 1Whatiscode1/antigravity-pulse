@@ -5,82 +5,73 @@
 </p>
 
 <p align="center">
-  <strong>极简悬浮感实时监控插件 — 在 Google Antigravity App 对话旁直接显示上下文占用与模型额度</strong><br />
-  <em>Minimalist live HUD plugin for Google Antigravity App — real-time context window usage, prompt cache hit rate, and model quota right beside your conversation.</em>
+  <strong>极简悬浮胶囊条 — 直接吸附在 Google Antigravity 顶部栏，实时显示上下文占用与 5h/周 剩余额度，无需点击切换</strong><br />
+  <em>Minimalist always-on-top floating top-bar HUD for Google Antigravity on Windows — live context window usage, prompt cache hit rate, and 5h/weekly quota right inside the top bar with zero clicks.</em>
 </p>
 
 ---
 
-## 为什么做这个插件？ / Why?
+## 为什么做这个工具？ / Why?
 
-在 Google Antigravity App 对话时，默认无法直观看到：
-1. **剩余额度**：每次都要点开设置或模型菜单里的 `View Usage` 才能查看。
-2. **当前上下文占用**：不知道对话已经用了多少 Token、缓存命中率如何、什么时候该 `/compact`。
+在 Google Antigravity App 对话时，默认需要层层点开菜单才能看剩余额度，也看不到当前对话的上下文占用与缓存命中率。
 
-**Antigravity Pulse** 基于官方 **MCP App** 规范开发，直接常驻在 Antigravity App 的**右侧辅助栏（`aux_pane`）**或**左侧导航栏（`global`）**，打开一次即可一直停留在对话旁边实时刷新，紧凑美观、零额外 Token 消耗。
+**Antigravity Pulse** 将一个极简半透明玻璃胶囊条**直接吸附在 Antigravity 窗口顶部栏空白处**：
 
-## 核心特性 / Features
-
-- **极简悬浮感 HUD**：紧凑卡片设计，自动适配 Antigravity 明暗主题（Dark / Light）与系统字体，放在窄侧栏里完全不占空间。
-- **实时上下文监控（零 Token 消耗）**：每 3 秒自动读取本地 `~/.gemini/antigravity/brain/*/transcript.jsonl`，精确展示：
-  - 当前模型与思考等级（如 `Neon · Medium`）
-  - 实时上下文占比与动态渐变进度条（绿 / 琥珀 / 红三色预警）
-  - 精确 Token 数（如 `46.0K / 1.0M`）、Prompt 缓存命中率（`缓存 79%`）、当前轮数
-  - 支持「自动跟随最新对话」或手动切换查看近期会话
-- **官方额度监控与倒计时**：调用官方 `agy usage --json` CLI，显示各额度窗口剩余百分比与重置倒计时；默认 5 分钟缓存 + 一键手动刷新，避免高频轮询。
-- **单文件极速打包**：服务端与前端分别打包为独立单文件（`dist/server.mjs` + `dist/index.html`），插件目录无需携带 `node_modules`，毫秒级启动。
-
-## 快速安装 / Installation
-
-### 前置要求 / Prerequisites
-- **Node.js 18+**
-- **Google Antigravity App**
-- *(可选，用于显示模型额度)* **Antigravity CLI (`agy`)**：
-  - Windows PowerShell: `irm https://antigravity.google/cli/install.ps1 | iex`
-  - macOS / Linux: `curl -fsSL https://antigravity.google/cli/install.sh | sh`
-  - 安装后在终端运行一次 `agy` 完成登录即可。
-
-### 一键安装到 Antigravity App
-
-```bash
-git clone https://github.com/1Whatiscode1/antigravity-pulse.git
-cd antigravity-pulse
+```text
+● Neon · Medium  |  上下文 ████░ 11.4% (114K) · 缓存 98%  |  5h ████░ 88% (4h35m) · 周 █░░░░ 11% (14h)  ↻
 ```
 
-**Windows (PowerShell):**
+- **零点击常驻可见**：打开即显示在当前对话界面顶部，不遮挡内容，也不抢占输入框键盘焦点（`WS_EX_NOACTIVATE`）。
+- **随窗口自动显隐**：Antigravity 在前台时自动吸附顶部栏居中；切换到其他软件或最小化时自动隐藏。
+- **零额外依赖（Windows 原生）**：基于 Windows 原生 WPF + Win32 DWM 实现，无需安装 Electron 或额外运行时，内存占用极低。
+- **零 Token 消耗 & 100% 官方合规数据源**：
+  - **上下文 & 缓存命中率**：每 2.5 秒本地读取 `~/.gemini/antigravity/brain/*/transcript.jsonl`。
+  - **5h / 周额度 & 重置倒计时**：调用官方 `agy usage --json` CLI，自动按当前对话模型匹配对应模型组（Gemini / Claude & GPT），悬停可查看全部模型组明细；默认 5 分钟缓存 + 点击 `↻` 随时手动刷新。
+
+---
+
+## 快速启动 / Quick Start (Windows)
+
+### 1. 安装官方 `agy` CLI（用于读取额度）
+在 PowerShell 中运行一次即可（无需管理员权限，自动复用 Antigravity 登录态）：
+```powershell
+irm https://antigravity.google/cli/install.ps1 | iex
+```
+
+### 2. 克隆并启动顶部悬浮胶囊条
+```powershell
+git clone https://github.com/1Whatiscode1/antigravity-pulse.git
+cd antigravity-pulse
+.\scripts\start-hud.ps1
+```
+
+也可以直接双击 `hud/Launch-PulseHUD.vbs` 无黑框静默启动。
+
+### 3. 常用操作
+- **悬停胶囊**：查看完整上下文明细与全部模型组（Gemini + Claude/GPT）的 5h / 周额度与重置倒计时。
+- **右键胶囊（或系统托盘绿点图标）**：
+  - `↻ 立即刷新额度`
+  - `仅在 Antigravity 前台显示`（可切换为桌面常驻）
+  - `允许拖动微调位置`（或随时按住 `Alt` + 左键拖动到对话框上方等任意位置，自动记住相对偏移）
+  - `↺ 重置到顶部栏居中`
+  - `🚀 开机自动启动`
+  - `✕ 退出 Antigravity Pulse`
+- **命令行停止**：`.\scripts\stop-hud.ps1`
+
+---
+
+## 附带：Antigravity App MCP 插件版 / Optional MCP App Side-Pane Plugin
+
+本仓库同时保留了官方 MCP App 侧栏插件源码（`src/` + `plugin.json`），如需在右侧辅助栏查看近期会话切换列表，可运行：
+
 ```powershell
 .\scripts\install.ps1
 ```
 
-**macOS / Linux:**
-```bash
-chmod +x scripts/install.sh
-./scripts/install.sh
-```
+## 隐私与安全 / Privacy & Safety
 
-脚本会自动安装构建（如尚未构建），并将最小化运行文件复制到 `~/.gemini/config/plugins/antigravity-pulse/`。
-
-## 使用方法 / Usage
-
-安装后无需繁琐配置，通过以下任一方式打开 **Pulse** 面板：
-1. **右侧常驻面板（推荐）**：点击对话右侧辅助栏的 **`+`** 按钮 → 选择 **Pulse**，即可在对话旁常驻显示。
-2. **左侧导航栏全屏视图**：点击左侧栏中的 **Pulse** 入口。
-3. **对话内唤起**：直接在对话里说「打开 Pulse」或「看看当前额度和上下文」，Agent 会自动为你打开侧栏面板。
-
-## 本地开发 / Development
-
-```bash
-npm install
-npm run typecheck
-npm run build
-```
-
-如需热迭代 UI，可在启动 MCP Server 时设置环境变量 `PULSE_APP_HTML=/path/to/dist/index.html`，重新打开面板即可加载最新页面。
-
-## 隐私与合规 / Privacy & Safety
-
-- **100% 本地运行**：不向任何第三方服务器发送数据。
-- **仅使用官方合规路径**：上下文读取自 Antigravity 本地会话日志（`transcript.jsonl`），额度读取自官方 `agy usage --json` CLI，且不做激进后台轮询。
+- **100% 本地运行**：不修改任何 Antigravity 安装文件、不注入进程内存、不向第三方服务器发送任何数据。
+- **合规调用**：上下文来自本地会话日志，额度来自官方 `agy usage --json`，不进行高频轮询。
 
 ## License
 

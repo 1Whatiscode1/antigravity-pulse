@@ -21860,6 +21860,7 @@ function findAgyBinary() {
   }
   const home = os2.homedir();
   const candidates = process.platform === "win32" ? [
+    path2.join(process.env.LOCALAPPDATA || "", "agy", "bin", "agy.exe"),
     path2.join(home, ".local", "bin", "agy.exe"),
     path2.join(home, ".antigravity", "bin", "agy.exe"),
     path2.join(process.env.LOCALAPPDATA || "", "Programs", "antigravity", "agy.exe"),
