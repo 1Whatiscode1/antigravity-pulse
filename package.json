@@ -1,0 +1,25 @@
+{
+  "name": "antigravity-pulse",
+  "version": "1.0.0",
+  "description": "Minimalist live HUD plugin for Google Antigravity App — displays real-time context window usage, prompt cache hit rate, and model quota right beside your conversation.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "build:ui": "vite build",
+    "build:server": "esbuild src/server.ts --bundle --platform=node --target=node18 --format=esm --outfile=dist/server.mjs --banner:js=\"import { createRequire } from 'module'; const require = createRequire(import.meta.url);\"",
+    "build": "npm run build:ui && npm run build:server",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.1",
+    "@modelcontextprotocol/sdk": "^1.25.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0",
+    "vite-plugin-singlefile": "^2.2.0"
+  }
+}

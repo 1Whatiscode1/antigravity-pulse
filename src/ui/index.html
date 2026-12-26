@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Antigravity Pulse</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main id="app" class="hud-shell">
+      <!-- Top Minimal Header -->
+      <header class="hud-header">
+        <div class="brand">
+          <span class="live-dot" id="live-dot" title="实时监听本地上下文"></span>
+          <span class="brand-name">Pulse</span>
+          <span class="model-pill" id="model-pill">—</span>
+        </div>
+        <button
+          id="btn-refresh"
+          class="icon-btn"
+          type="button"
+          title="立即刷新额度与上下文"
+          aria-label="刷新"
+        >
+          <svg class="icon-refresh" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.62" />
+            <path d="M13.5 2.75v2.75h-2.75" />
+          </svg>
+        </button>
+      </header>
+
+      <!-- Context Window Card -->
+      <section class="hud-card" aria-label="上下文占用">
+        <div class="card-row">
+          <span class="card-label">上下文</span>
+          <span class="metric-pct" id="ctx-pct">—</span>
+        </div>
+
+        <div class="bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="ctx-bar-track">
+          <div class="bar-fill tone-good" id="ctx-bar-fill" style="width: 0%"></div>
+        </div>
+
+        <div class="meta-strip">
+          <span class="meta-item mono" id="ctx-tokens">0 / 1.0M</span>
+          <span class="meta-sep">·</span>
+          <span class="meta-item" id="ctx-cache">缓存 —</span>
+          <span class="meta-sep">·</span>
+          <span class="meta-item" id="ctx-turns">0 轮</span>
+        </div>
+
+        <div class="session-row">
+          <button id="btn-session-toggle" class="session-trigger" type="button" title="切换查看的会话">
+            <span class="session-dot"></span>
+            <span class="session-title" id="ctx-title">等待会话数据…</span>
+            <svg class="chevron" viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 4.5 6 7.5 9 4.5" />
+            </svg>
+          </button>
+          <div id="session-menu" class="session-menu hidden"></div>
+        </div>
+      </section>
+
+      <!-- Quota Card -->
+      <section class="hud-card" aria-label="模型额度">
+        <div class="card-row">
+          <div class="label-group">
+            <span class="card-label">额度</span>
+            <span class="plan-pill hidden" id="plan-pill"></span>
+          </div>
+          <span class="updated-at" id="quota-updated">—</span>
+        </div>
+
+        <div id="quota-body" class="quota-body">
+          <div class="skeleton-row"></div>
+          <div class="skeleton-row short"></div>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
