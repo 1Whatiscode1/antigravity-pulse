@@ -130,58 +130,77 @@ function Refresh-ConversationTitleMap([bool]$force = $false) {
     return
   }
   try {
-    $headers = @{
-      'Connect-Protocol-Version' = '1'
-      'x-antigravity-csrf-token' = $csrf
-    }
-    $resp = Invoke-RestMethod -Method Post `
-      -Uri "http://$addr/product.v1.ConversationService/ListConversations" `
-      -ContentType 'application/json' `
-      -Headers $headers `
-      -Body '{"pageSize":50,"includeArchived":false}' `
-      -TimeoutSec 3 `
-      -ErrorAction Stop
+    $wc = New-Object System.Net.WebClient
+    $wc.Encoding = [System.Text.Encoding]::UTF8
+    $wc.Headers.Add('Content-Type', 'application/json')
+    $wc.Headers.Add('Connect-Protocol-Version', '1')
+    $wc.Headers.Add('x-antigravity-csrf-token', $csrf)
+    $rawJson = $wc.UploadString("http://$addr/product.v1.ConversationService/ListConversations", 'POST', '{"pageSize":80,"includeArchived":false}')
+    $wc.Dispose()
+
+    $resp = $rawJson | ConvertFrom-Json
     $map = @{}
+    $idToTitle = @{}
     if ($resp -and $resp.conversations) {
       foreach ($c in @($resp.conversations)) {
         $cid = [string]$c.id
         if (-not $cid) { continue }
         $t1 = if ($c.annotations -and $c.annotations.title) { ([string]$c.annotations.title).Trim() } else { '' }
         $t2 = if ($c.state -and $c.state.summary) { ([string]$c.state.summary).Trim() } else { '' }
-        if ($t1) { $map[$t1.ToLowerInvariant()] = $cid }
-        if ($t2 -and -not $map.ContainsKey($t2.ToLowerInvariant())) { $map[$t2.ToLowerInvariant()] = $cid }
+        if ($t1) {
+          $map[$t1.ToLowerInvariant()] = $cid
+          $idToTitle[$cid] = $t1
+        }
+        if ($t2) {
+          $k2 = $t2.ToLowerInvariant()
+          if (-not $map.ContainsKey($k2)) { $map[$k2] = $cid }
+          if (-not $idToTitle.ContainsKey($cid)) { $idToTitle[$cid] = $t2 }
+        }
       }
     }
     $script:TitleToIdMap = $map
+    $script:IdToDisplayTitle = $idToTitle
     $script:TitleMapFetchedAt = [DateTime]::UtcNow
   } catch {}
 }
 
-function Resolve-ConversationIdByTitle([string]$winTitle) {
-  if ([string]::IsNullOrWhiteSpace($winTitle)) { return $null }
+$script:IdToDisplayTitle = @{}
+
+function Test-IsBlankViewTitle([string]$winTitle) {
+  if ([string]::IsNullOrWhiteSpace($winTitle)) { return $true }
   $clean = ($winTitle -replace '\s*[-—|]\s*Antigravity.*$', '').Trim()
-  if ([string]::IsNullOrWhiteSpace($clean) -or $clean -in @('Antigravity', 'Pulse', 'Settings', 'Plugins', 'New Conversation', '新建对话')) {
-    return $null
-  }
-  $key = $clean.ToLowerInvariant()
+  if ([string]::IsNullOrWhiteSpace($clean)) { return $true }
+  $blankTitles = @(
+    'Antigravity', 'Google Antigravity', 'New Conversation', '新建对话',
+    'Settings', '设置', 'Plugins', '插件', 'Customizations', 'Pulse',
+    'Automations', '自动化', 'Scheduled Tasks', 'Projects', '项目'
+  )
+  return ($blankTitles -contains $clean)
+}
+
+function Resolve-ConversationIdByTitle([string]$winTitle) {
+  if (Test-IsBlankViewTitle $winTitle) { return $null }
+  $clean = ($winTitle -replace '\s*[-—|]\s*Antigravity.*$', '').Trim()
+  # Strip trailing ellipsis ("..." or "…") added when Antigravity truncates long titles
+  $cleanNoEllipsis = ($clean -replace '(\.{2,}|…)+$', '').Trim()
+  if ([string]::IsNullOrWhiteSpace($cleanNoEllipsis)) { return $null }
+  $key = $cleanNoEllipsis.ToLowerInvariant()
 
   Refresh-ConversationTitleMap $false
-  if ($script:TitleToIdMap.ContainsKey($key)) {
-    return $script:TitleToIdMap[$key]
-  }
-  # Prefix / contains match for truncated titles
-  foreach ($k in $script:TitleToIdMap.Keys) {
-    if ($k.StartsWith($key) -or $key.StartsWith($k)) {
-      return $script:TitleToIdMap[$k]
-    }
-  }
-  # Retry once with forced refresh in case it's a newly created conversation
+  $found = Match-TitleKey $key
+  if ($found) { return $found }
+
+  # Force refresh once in case this conversation was just created/renamed
   Refresh-ConversationTitleMap $true
+  return (Match-TitleKey $key)
+}
+
+function Match-TitleKey([string]$key) {
   if ($script:TitleToIdMap.ContainsKey($key)) {
     return $script:TitleToIdMap[$key]
   }
   foreach ($k in $script:TitleToIdMap.Keys) {
-    if ($k.StartsWith($key) -or $key.StartsWith($k)) {
+    if ($k.StartsWith($key) -or ($k.Length -ge 4 -and $key.StartsWith($k))) {
       return $script:TitleToIdMap[$k]
     }
   }
@@ -335,13 +354,7 @@ function Parse-SingleTranscript([string]$id, [string]$filePath) {
   $cacheRate = if ($active -gt 0) { [Math]::Round(($cacheTok / $active) * 100.0, 0) } else { $null }
 
   # Prefer official conversation title if known
-  $displayTitle = $firstPrompt
-  foreach ($k in $script:TitleToIdMap.Keys) {
-    if ($script:TitleToIdMap[$k] -eq $id) {
-      $displayTitle = $k
-      break
-    }
-  }
+  $displayTitle = if ($script:IdToDisplayTitle.ContainsKey($id)) { $script:IdToDisplayTitle[$id] } else { $firstPrompt }
   if (-not $displayTitle) { $displayTitle = $id.Substring(0, [Math]::Min(8, $id.Length)) }
 
   return @{
@@ -386,30 +399,6 @@ function Read-ContextSnapshot {
 
   $sorted = @($allFiles | Sort-Object { $_.Mtime } -Descending)
 
-  # Resolve target conversation:
-  # 1. User-pinned conversation
-  # 2. Active Antigravity window title match (instant switch on click!)
-  # 3. Most recently modified transcript.jsonl
-  $targetId = $script:PinnedConversationId
-  $matchedBy = if ($targetId) { '已固定' } else { '最新活跃' }
-
-  if (-not $targetId -and $script:LastWindowTitle) {
-    $byTitle = Resolve-ConversationIdByTitle $script:LastWindowTitle
-    if ($byTitle) {
-      $targetId = $byTitle
-      $matchedBy = '当前窗口'
-    }
-  }
-
-  $targetEntry = $null
-  if ($targetId) {
-    $targetEntry = $sorted | Where-Object { $_.Id -eq $targetId } | Select-Object -First 1
-  }
-  if (-not $targetEntry) {
-    $targetEntry = $sorted[0]
-    $matchedBy = '最新活跃'
-  }
-
   # Refresh recent conversations list (top 8) for right-click switcher
   $recentList = New-Object System.Collections.ArrayList
   foreach ($item in ($sorted | Select-Object -First 8)) {
@@ -420,12 +409,73 @@ function Read-ContextSnapshot {
   }
   $script:RecentConversations = @($recentList)
 
+  # Resolve target conversation:
+  # 1. User-pinned conversation
+  # 2. Blank / New Conversation / Settings screen -> explicitly 0% (no stale context!)
+  # 3. Active Antigravity window title match (instant switch on click!)
+  # 4. Fallback to recent transcript ONLY if LS title map is unavailable
+  $targetId = $script:PinnedConversationId
+  $matchedBy = if ($targetId) { '已固定' } else { '' }
+
+  if (-not $targetId) {
+    if (Test-IsBlankViewTitle $script:LastWindowTitle) {
+      return @{
+        Available = $false
+        IsNewChat = $true
+        Title     = if ($script:LastWindowTitle) { $script:LastWindowTitle } else { '新对话' }
+      }
+    }
+
+    $byTitle = Resolve-ConversationIdByTitle $script:LastWindowTitle
+    if ($byTitle) {
+      $targetId = $byTitle
+      $matchedBy = '当前窗口'
+    } else {
+      # Also try matching window title against local first prompts
+      $cleanTitle = (($script:LastWindowTitle -replace '\s*[-—|]\s*Antigravity.*$', '') -replace '(\.{2,}|…)+$', '').Trim().ToLowerInvariant()
+      if ($cleanTitle) {
+        foreach ($rc in $script:RecentConversations) {
+          $rt = ([string]$rc.Title).ToLowerInvariant()
+          if ($rt -and ($rt.StartsWith($cleanTitle) -or $cleanTitle.StartsWith($rt))) {
+            $targetId = $rc.ConversationId
+            $matchedBy = '本地标题'
+            break
+          }
+        }
+      }
+
+      if (-not $targetId) {
+        if ($script:TitleToIdMap.Count -gt 0) {
+          # LS is connected and this window title has no transcript yet -> brand new empty chat (0%)
+          return @{
+            Available = $false
+            IsNewChat = $true
+            Title     = $script:LastWindowTitle
+          }
+        }
+        # Standalone mode without LS connection: fallback to most recently written transcript
+        $targetId = $sorted[0].Id
+        $matchedBy = '最新活跃'
+      }
+    }
+  }
+
+  $targetEntry = $sorted | Where-Object { $_.Id -eq $targetId } | Select-Object -First 1
+  if (-not $targetEntry) {
+    # Matched a conversation ID in LS that hasn't written a transcript yet -> 0%
+    return @{
+      Available = $false
+      IsNewChat = $true
+      Title     = if ($script:IdToDisplayTitle.ContainsKey($targetId)) { $script:IdToDisplayTitle[$targetId] } else { '新对话' }
+    }
+  }
+
   $selected = $script:RecentConversations | Where-Object { $_.ConversationId -eq $targetEntry.Id } | Select-Object -First 1
   if (-not $selected) {
     $selected = Parse-SingleTranscript $targetEntry.Id $targetEntry.Path
   }
   if (-not $selected) {
-    return @{ Available = $false }
+    return @{ Available = $false; IsNewChat = $true; Title = '新对话' }
   }
   $selected.MatchedBy = $matchedBy
   return $selected
@@ -1001,12 +1051,13 @@ function Update-HudText {
     $tooltipLines.Add("上下文: $tokStr / $winStr ($($pct)%)$cachePart · $($ctx.Turns) 轮")
   } else {
     $LiveDot.Fill = $BrushMuted
-    $TxtModel.Text = 'Idle'
+    $TxtModel.Text = '新对话'
     $CtxArc.Data = $null
     $TxtCtxPct.Text = '0%'
     $TxtCtxPct.Foreground = $BrushMuted
-    $TxtCtxDetail.Text = ' · 等待会话'
-    $tooltipLines.Add('上下文: 暂无本地对话日志')
+    $TxtCtxDetail.Text = ' · 0K'
+    $tLbl = if ($ctx.ContainsKey('Title') -and $ctx.Title) { $ctx.Title } else { '未选择对话' }
+    $tooltipLines.Add("当前界面: $tLbl (上下文 0%)")
   }
 
   $qs = $script:QuotaState
