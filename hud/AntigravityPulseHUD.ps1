@@ -89,7 +89,19 @@ public static class PulseNative {
     private static IntPtr _selfHwndRef = IntPtr.Zero;
     private static IntPtr _trackedTargetHwnd = IntPtr.Zero;
     private static bool _onlyWhenActive = true;
+    private static volatile bool _isTargetMinimized = false;
+    private static long _suppressShowUntilTicks = 0;
     private static Action _onSyncNeeded;
+
+    public static bool IsShowSuppressed() {
+        if (_isTargetMinimized) return true;
+        long until = Interlocked.Read(ref _suppressShowUntilTicks);
+        return until > 0 && DateTime.UtcNow.Ticks < until;
+    }
+
+    public static void ClearTargetMinimized() {
+        _isTargetMinimized = false;
+    }
 
     public static void SetHookContext(IntPtr selfHwnd, bool onlyWhenActive, Action onSyncNeeded) {
         _selfHwndRef = selfHwnd;
@@ -127,15 +139,16 @@ public static class PulseNative {
         int idObject, int idChild, uint dwEventThread, uint dwmsEventTime) {
         if (eventType == EVENT_SYSTEM_MINIMIZESTART) {
             if (hwnd == _trackedTargetHwnd && _selfHwndRef != IntPtr.Zero) {
-                // 0ms hide the exact instant Minimize starts!
+                _isTargetMinimized = true;
                 HideOverlay(_selfHwndRef);
             }
             return;
         }
         if (eventType == EVENT_SYSTEM_MINIMIZEEND) {
             if (hwnd == _trackedTargetHwnd) {
-                var cb = _onSyncNeeded;
-                if (cb != null) cb();
+                _isTargetMinimized = false;
+                // Wait 90ms for DWM restore frame to finish settling before fading in
+                Interlocked.Exchange(ref _suppressShowUntilTicks, DateTime.UtcNow.AddMilliseconds(90).Ticks);
             }
             return;
         }
@@ -146,6 +159,10 @@ public static class PulseNative {
                     HideOverlay(_selfHwndRef);
                 }
             }
+            if (hwnd == _trackedTargetHwnd && _isTargetMinimized && !IsIconic(hwnd)) {
+                _isTargetMinimized = false;
+                Interlocked.Exchange(ref _suppressShowUntilTicks, DateTime.UtcNow.AddMilliseconds(160).Ticks);
+            }
             var cb = _onSyncNeeded;
             if (cb != null) cb();
             return;
@@ -154,11 +171,14 @@ public static class PulseNative {
             if (hwnd == _trackedTargetHwnd && idObject == OBJID_WINDOW && idChild == CHILDID_SELF) {
                 RECT r;
                 if (IsIconic(hwnd) || (TryGetWindowBounds(hwnd, out r) && (r.Left <= -10000 || r.Top <= -10000))) {
+                    _isTargetMinimized = true;
                     HideOverlay(_selfHwndRef);
                     return;
                 }
-                var cb = _onSyncNeeded;
-                if (cb != null) cb();
+                if (!_isTargetMinimized) {
+                    var cb = _onSyncNeeded;
+                    if (cb != null) cb();
+                }
             }
         }
     }
@@ -946,6 +966,7 @@ function Consume-QuotaResultIfReady {
           BorderThickness="1"
           Padding="10,0,7,0"
           Height="30"
+          Opacity="0"
           Margin="4">
     <Border.Effect>
       <DropShadowEffect BlurRadius="10" ShadowDepth="1.5" Opacity="0.30" Color="#080E10"/>
@@ -1440,6 +1461,23 @@ function Update-HudText {
   $PillBorder.ToolTip = ($tooltipLines -join "`n")
 }
 
+function Start-FadeIn {
+  $anim = New-Object System.Windows.Media.Animation.DoubleAnimation
+  $anim.From = 0.0
+  $anim.To = 1.0
+  $anim.Duration = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(160))
+  $ease = New-Object System.Windows.Media.Animation.CubicEase
+  $ease.EasingMode = [System.Windows.Media.Animation.EasingMode]::EaseOut
+  $anim.EasingFunction = $ease
+  $PillBorder.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $anim)
+}
+
+function Hide-HudInstant {
+  $PillBorder.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
+  $PillBorder.Opacity = 0.0
+  [PulseNative]::HideOverlay($script:SelfHwnd)
+}
+
 $script:TrackTickCount = 0
 $script:InPositionUpdate = $false
 
@@ -1462,7 +1500,7 @@ function Update-WindowPositionCore {
   }
 
   # Watchdog: exit cleanly if spawned by Antigravity MCP server and parent died
-  if ($FollowParentPid -gt 0 -and ($script:TrackTickCount % 40 -eq 0)) {
+  if ($FollowParentPid -gt 0 -and ($script:TrackTickCount % 80 -eq 0)) {
     if (-not [PulseNative]::IsProcessAlive($FollowParentPid)) {
       $window.Close()
       return
@@ -1480,6 +1518,15 @@ function Update-WindowPositionCore {
 
   if ($isAntigravity -and -not [PulseNative]::IsIconic($fg)) {
     [PulseNative]::SetTrackedTarget($fg)
+    # Wait for Windows DWM restore animation to settle before fading back in
+    if ([PulseNative]::IsShowSuppressed()) {
+      # Safety: if window is no longer iconic and bounds are valid, clear stuck minimize flag once animation window passes
+      $rCheck = New-Object PulseNative+RECT
+      if ([PulseNative]::TryGetWindowBounds($fg, [ref]$rCheck) -and $rCheck.Left -gt -10000 -and $rCheck.Top -gt -10000) {
+        [PulseNative]::ClearTargetMinimized()
+      }
+      return
+    }
     if ($title -and ($title -ne $script:LastWindowTitle)) {
       $script:LastWindowTitle = $title
       if ($null -eq $script:PinnedConversationId) {
@@ -1528,17 +1575,26 @@ function Update-WindowPositionCore {
       if ([Math]::Abs($window.Left - $targetLeft) -gt 0.5) { $window.Left = $targetLeft }
       if ([Math]::Abs($window.Top - $targetTop) -gt 0.5)   { $window.Top = $targetTop }
 
-      # Native Win32 show + topmost re-assert (never tears down WPF layered surface, survives minimize/Win+D)
-      $wasHidden = -not [PulseNative]::IsWindowVisible($script:SelfHwnd)
-      if ($wasHidden -or ($script:TrackTickCount % 7 -eq 0)) {
+      # Native Win32 show + topmost re-assert with smooth 160ms fade-in when reappearing
+      $wasHidden = (-not [PulseNative]::IsWindowVisible($script:SelfHwnd)) -or ($PillBorder.Opacity -lt 0.1)
+      if ($wasHidden) {
+        $PillBorder.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
+        $PillBorder.Opacity = 0.0
+        [PulseNative]::ShowTopmostNoActivate($script:SelfHwnd)
+        Start-FadeIn
+      } elseif ($script:TrackTickCount % 14 -eq 0) {
         [PulseNative]::ShowTopmostNoActivate($script:SelfHwnd)
       }
     }
   } else {
     if ($script:Prefs.onlyWhenAntigravityActive) {
-      [PulseNative]::HideOverlay($script:SelfHwnd)
+      Hide-HudInstant
     } else {
-      if (-not [PulseNative]::IsWindowVisible($script:SelfHwnd) -or ($script:TrackTickCount % 10 -eq 0)) {
+      $wasHidden = (-not [PulseNative]::IsWindowVisible($script:SelfHwnd)) -or ($PillBorder.Opacity -lt 0.1)
+      if ($wasHidden) {
+        [PulseNative]::ShowTopmostNoActivate($script:SelfHwnd)
+        Start-FadeIn
+      } elseif ($script:TrackTickCount % 10 -eq 0) {
         [PulseNative]::ShowTopmostNoActivate($script:SelfHwnd)
       }
     }
@@ -1546,7 +1602,7 @@ function Update-WindowPositionCore {
 }
 
 $trackTimer = New-Object System.Windows.Threading.DispatcherTimer
-$trackTimer.Interval = [TimeSpan]::FromMilliseconds(120)
+$trackTimer.Interval = [TimeSpan]::FromMilliseconds(60)
 $trackTimer.Add_Tick({ Update-WindowPosition })
 
 $contextTimer = New-Object System.Windows.Threading.DispatcherTimer
