@@ -45,6 +45,19 @@ public static class PulseWin32 {
     public const int WS_EX_TOOLWINDOW = 0x00000080;
     public const int WS_EX_NOACTIVATE = 0x08000000;
     public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+    public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+    public const uint SWP_NOSIZE = 0x0001;
+    public const uint SWP_NOMOVE = 0x0002;
+    public const uint SWP_NOACTIVATE = 0x0010;
+    public const uint SWP_SHOWWINDOW = 0x0040;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+    public static void EnsureTopmost(IntPtr hWnd) {
+        if (hWnd == IntPtr.Zero) return;
+        SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
 
     [DllImport("user32.dll")]
     public static extern IntPtr GetForegroundWindow();
@@ -1175,6 +1188,8 @@ function Update-HudText {
   $PillBorder.ToolTip = ($tooltipLines -join "`n")
 }
 
+$script:WasHiddenOrMinimized = $true
+
 function Update-WindowPosition {
   $fg = [PulseWin32]::GetForegroundWindow()
   if ($fg -eq [IntPtr]::Zero) { return }
@@ -1193,6 +1208,11 @@ function Update-WindowPosition {
     }
     $rect = New-Object PulseWin32+RECT
     if ([PulseWin32]::TryGetWindowBounds($fg, [ref]$rect)) {
+      # Skip transient off-screen bounds during minimize/restore animation
+      if ($rect.Left -le -10000 -or $rect.Top -le -10000 -or ($rect.Right - $rect.Left) -lt 200) {
+        return
+      }
+
       $source = [System.Windows.PresentationSource]::FromVisual($window)
       $scaleX = 1.0
       $scaleY = 1.0
@@ -1207,8 +1227,12 @@ function Update-WindowPosition {
       $winWidth = ($rect.Right - $rect.Left) * $scaleX
       $script:LastAntigravityBounds = @{ Left = $winLeft; Top = $winTop; Width = $winWidth }
 
+      $needsReassertTopmost = $script:WasHiddenOrMinimized -or ($window.Visibility -ne [System.Windows.Visibility]::Visible)
       if ($window.Visibility -ne [System.Windows.Visibility]::Visible) {
         $window.Visibility = [System.Windows.Visibility]::Visible
+      }
+      if ($window.WindowState -ne [System.Windows.WindowState]::Normal) {
+        $window.WindowState = [System.Windows.WindowState]::Normal
       }
 
       $pillW = if ($window.ActualWidth -gt 0) { $window.ActualWidth } else { 320.0 }
@@ -1222,8 +1246,16 @@ function Update-WindowPosition {
 
       if ([Math]::Abs($window.Left - $targetLeft) -gt 0.5) { $window.Left = $targetLeft }
       if ([Math]::Abs($window.Top - $targetTop) -gt 0.5)   { $window.Top = $targetTop }
+
+      if ($needsReassertTopmost) {
+        $window.Topmost = $false
+        $window.Topmost = $true
+        [PulseWin32]::EnsureTopmost($script:SelfHwnd)
+        $script:WasHiddenOrMinimized = $false
+      }
     }
   } else {
+    $script:WasHiddenOrMinimized = $true
     if ($script:Prefs.onlyWhenAntigravityActive) {
       if ($window.Visibility -eq [System.Windows.Visibility]::Visible) {
         $window.Visibility = [System.Windows.Visibility]::Collapsed
@@ -1232,6 +1264,7 @@ function Update-WindowPosition {
       if ($window.Visibility -ne [System.Windows.Visibility]::Visible) {
         $window.Visibility = [System.Windows.Visibility]::Visible
       }
+      [PulseWin32]::EnsureTopmost($script:SelfHwnd)
     }
   }
 }
