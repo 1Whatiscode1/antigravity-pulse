@@ -4,6 +4,8 @@
   "version": "1.0.0",
   "description": "Minimalist floating HUD for Google Antigravity App that displays live context window usage, prompt cache hit rate, and model quota beside your conversation.",
   "logo": "assets/logo.svg",
+  "homepage": "https://github.com/1Whatiscode1/antigravity-pulse",
+  "repository": "https://github.com/1Whatiscode1/antigravity-pulse",
   "suggestedPrompts": [
     "Open Pulse HUD to monitor my live context and quota",
     "Check my current conversation context window usage",

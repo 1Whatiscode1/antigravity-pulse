@@ -43,7 +43,7 @@
 ### 一键安装到 Antigravity App
 
 ```bash
-git clone https://github.com/<your-username>/antigravity-pulse.git
+git clone https://github.com/1Whatiscode1/antigravity-pulse.git
 cd antigravity-pulse
 ```
 
