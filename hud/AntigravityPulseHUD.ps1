@@ -548,22 +548,17 @@ function Resolve-ModelMeta([string]$raw) {
     return @{ Label = '新对话'; Window = 1000000 }
   }
   $m = $raw.Trim().ToLowerInvariant()
-  $effort = ''
-  if ($m -match '-(low|medium|high|xhigh|extra)$') {
-    $e = $Matches[1]
-    $effort = if ($e -eq 'xhigh') { 'Extra' } else { $e.Substring(0,1).ToUpper() + $e.Substring(1) }
-  }
-  $suffix = if ($effort) { " · $effort" } else { '' }
+  $base = ($raw.Trim() -replace '-(low|medium|high|xhigh|extra)$', '')
 
-  if ($m -like '*neon*')         { return @{ Label = "Neon$suffix"; Window = 1000000 } }
-  if ($m -like '*carbon*')       { return @{ Label = "Carbon$suffix"; Window = 1000000 } }
-  if ($m -like '*hydrogen*')     { return @{ Label = "Hydrogen$suffix"; Window = 1000000 } }
-  if ($m -like '*helium*')       { return @{ Label = "Helium$suffix"; Window = 1000000 } }
-  if ($m -like '*orchestrator*') { return @{ Label = "Orchestrator$suffix"; Window = 1000000 } }
-  if ($m -like '*gemini*')       { return @{ Label = $raw; Window = 1000000 } }
-  if ($m -like '*claude*')       { return @{ Label = $raw; Window = 200000 } }
-  if ($m -like '*gpt*' -or $m -match '^o[1-9]') { return @{ Label = $raw; Window = 200000 } }
-  return @{ Label = $raw; Window = 1000000 }
+  if ($m -like '*orchestrator*') { return @{ Label = 'Orchestrator'; Window = 1000000 } }
+  if ($m -like '*neon*')         { return @{ Label = 'Neon'; Window = 1000000 } }
+  if ($m -like '*carbon*')       { return @{ Label = 'Carbon'; Window = 1000000 } }
+  if ($m -like '*hydrogen*')     { return @{ Label = 'Hydrogen'; Window = 1000000 } }
+  if ($m -like '*helium*')       { return @{ Label = 'Helium'; Window = 1000000 } }
+  if ($m -like '*gemini*')       { return @{ Label = $base; Window = 1000000 } }
+  if ($m -like '*claude*')       { return @{ Label = $base; Window = 200000 } }
+  if ($m -like '*gpt*' -or $m -match '^o[1-9]') { return @{ Label = $base; Window = 200000 } }
+  return @{ Label = $base; Window = 1000000 }
 }
 
 function Parse-SingleTranscript([string]$id, [string]$filePath) {

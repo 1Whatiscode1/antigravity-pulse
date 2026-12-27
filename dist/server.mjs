@@ -21629,31 +21629,32 @@ function resolveModelMeta(rawModel) {
   if (!m) {
     return { label: "Unknown", contextWindow: 1e6 };
   }
-  const effortMatch = m.match(/-(low|medium|high|xhigh|extra)$/);
-  const effort = effortMatch ? effortMatch[1] === "xhigh" ? "Extra" : effortMatch[1].charAt(0).toUpperCase() + effortMatch[1].slice(1) : "";
-  const suffix = effort ? ` \xB7 ${effort}` : "";
+  const base = rawModel.trim().replace(/-(low|medium|high|xhigh|extra)$/i, "");
+  if (m.includes("orchestrator")) {
+    return { label: "Orchestrator", contextWindow: 1e6 };
+  }
   if (m.includes("neon")) {
-    return { label: `Neon${suffix}`, contextWindow: 1e6 };
+    return { label: "Neon", contextWindow: 1e6 };
   }
   if (m.includes("carbon")) {
-    return { label: `Carbon${suffix}`, contextWindow: 1e6 };
+    return { label: "Carbon", contextWindow: 1e6 };
   }
   if (m.includes("hydrogen")) {
-    return { label: `Hydrogen${suffix}`, contextWindow: 1e6 };
+    return { label: "Hydrogen", contextWindow: 1e6 };
   }
-  if (m.includes("orchestrator")) {
-    return { label: `Orchestrator${suffix}`, contextWindow: 1e6 };
+  if (m.includes("helium")) {
+    return { label: "Helium", contextWindow: 1e6 };
   }
   if (m.includes("gemini")) {
-    return { label: formatFallbackModel(rawModel), contextWindow: 1e6 };
+    return { label: formatFallbackModel(base), contextWindow: 1e6 };
   }
   if (m.includes("claude")) {
-    return { label: formatFallbackModel(rawModel), contextWindow: 2e5 };
+    return { label: formatFallbackModel(base), contextWindow: 2e5 };
   }
   if (m.includes("gpt") || /^o[1-9]/.test(m)) {
-    return { label: formatFallbackModel(rawModel), contextWindow: 2e5 };
+    return { label: formatFallbackModel(base), contextWindow: 2e5 };
   }
-  return { label: formatFallbackModel(rawModel), contextWindow: 1e6 };
+  return { label: formatFallbackModel(base), contextWindow: 1e6 };
 }
 function formatFallbackModel(raw) {
   return raw.replace(/^models\//i, "").split(/[-_]/).filter(Boolean).map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(" ");

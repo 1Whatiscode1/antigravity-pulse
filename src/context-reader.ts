@@ -36,37 +36,34 @@ export function resolveModelMeta(rawModel: string): ModelMeta {
     return { label: 'Unknown', contextWindow: 1_000_000 };
   }
 
-  const effortMatch = m.match(/-(low|medium|high|xhigh|extra)$/);
-  const effort = effortMatch
-    ? effortMatch[1] === 'xhigh'
-      ? 'Extra'
-      : effortMatch[1].charAt(0).toUpperCase() + effortMatch[1].slice(1)
-    : '';
-  const suffix = effort ? ` · ${effort}` : '';
+  const base = rawModel.trim().replace(/-(low|medium|high|xhigh|extra)$/i, '');
 
+  if (m.includes('orchestrator')) {
+    return { label: 'Orchestrator', contextWindow: 1_000_000 };
+  }
   if (m.includes('neon')) {
-    return { label: `Neon${suffix}`, contextWindow: 1_000_000 };
+    return { label: 'Neon', contextWindow: 1_000_000 };
   }
   if (m.includes('carbon')) {
-    return { label: `Carbon${suffix}`, contextWindow: 1_000_000 };
+    return { label: 'Carbon', contextWindow: 1_000_000 };
   }
   if (m.includes('hydrogen')) {
-    return { label: `Hydrogen${suffix}`, contextWindow: 1_000_000 };
+    return { label: 'Hydrogen', contextWindow: 1_000_000 };
   }
-  if (m.includes('orchestrator')) {
-    return { label: `Orchestrator${suffix}`, contextWindow: 1_000_000 };
+  if (m.includes('helium')) {
+    return { label: 'Helium', contextWindow: 1_000_000 };
   }
   if (m.includes('gemini')) {
-    return { label: formatFallbackModel(rawModel), contextWindow: 1_000_000 };
+    return { label: formatFallbackModel(base), contextWindow: 1_000_000 };
   }
   if (m.includes('claude')) {
-    return { label: formatFallbackModel(rawModel), contextWindow: 200_000 };
+    return { label: formatFallbackModel(base), contextWindow: 200_000 };
   }
   if (m.includes('gpt') || /^o[1-9]/.test(m)) {
-    return { label: formatFallbackModel(rawModel), contextWindow: 200_000 };
+    return { label: formatFallbackModel(base), contextWindow: 200_000 };
   }
 
-  return { label: formatFallbackModel(rawModel), contextWindow: 1_000_000 };
+  return { label: formatFallbackModel(base), contextWindow: 1_000_000 };
 }
 
 function formatFallbackModel(raw: string): string {
