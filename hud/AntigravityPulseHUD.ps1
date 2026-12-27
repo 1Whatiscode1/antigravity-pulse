@@ -1525,8 +1525,8 @@ function Update-WindowPositionCore {
         $targetLeft = $winLeft + [double]$script:Prefs.customOffsetX
         $targetTop  = $winTop + [double]$script:Prefs.customOffsetY
       } else {
-        # Right-align near the top-right action icons ("...") while staying clear of window buttons
-        $rightMargin = 235.0
+        # Right-align tightly beside the top-right "..." button while staying clear of window buttons
+        $rightMargin = 180.0
         $preferredLeft = $winLeft + $winWidth - $pillW - $rightMargin
         $minLeft = $winLeft + 190.0
         $targetLeft = [Math]::Max($minLeft, $preferredLeft)
