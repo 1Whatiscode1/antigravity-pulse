@@ -1265,7 +1265,7 @@ $miDrag.Add_Click({
   Save-Prefs
 })
 
-$miResetPos = New-Object System.Windows.Controls.MenuItem -Property @{ Header = '↺ 重置到顶部栏居中' }
+$miResetPos = New-Object System.Windows.Controls.MenuItem -Property @{ Header = '↺ 重置到顶部栏右侧' }
 $miResetPos.Add_Click({
   $script:Prefs.customOffsetX = $null
   $script:Prefs.customOffsetY = $null
@@ -1326,7 +1326,7 @@ $script:TrayIcon.Visible = $true
 $trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $tRefresh = $trayMenu.Items.Add('立即刷新额度')
 $tRefresh.Add_Click({ $window.Dispatcher.Invoke({ Refresh-ConversationTitleMap $true; if (-not [PulseNative]::IsQuotaInFlight()) { $TxtQuota5h.Text = '…'; Start-QuotaFetchAsync }; Update-HudText }) })
-$tReset = $trayMenu.Items.Add('重置到顶部栏居中')
+$tReset = $trayMenu.Items.Add('重置到顶部栏右侧')
 $tReset.Add_Click({ $window.Dispatcher.Invoke({ $script:Prefs.customOffsetX = $null; $script:Prefs.customOffsetY = $null; Save-Prefs }) })
 $tQuit = $trayMenu.Items.Add('退出 Antigravity Pulse')
 $tQuit.Add_Click({ $window.Dispatcher.Invoke({ $window.Close() }) })
@@ -1530,15 +1530,11 @@ function Update-WindowPositionCore {
         $targetLeft = $winLeft + [double]$script:Prefs.customOffsetX
         $targetTop  = $winTop + [double]$script:Prefs.customOffsetY
       } else {
-        $centeredLeft = $winLeft + (($winWidth - $pillW) / 2.0)
-        # Keep clear of left nav icons (~190px) and right window buttons (~145px) when possible
+        # Right-align near the top-right action icons ("...") while staying clear of window buttons
+        $rightMargin = 235.0
+        $preferredLeft = $winLeft + $winWidth - $pillW - $rightMargin
         $minLeft = $winLeft + 190.0
-        $maxLeft = $winLeft + $winWidth - $pillW - 145.0
-        if ($maxLeft -ge $minLeft) {
-          $targetLeft = [Math]::Max($minLeft, [Math]::Min($maxLeft, $centeredLeft))
-        } else {
-          $targetLeft = $centeredLeft
-        }
+        $targetLeft = [Math]::Max($minLeft, $preferredLeft)
         $targetTop = $winTop + 1.0
       }
 
