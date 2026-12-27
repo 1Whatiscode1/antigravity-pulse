@@ -1525,12 +1525,12 @@ function Update-WindowPositionCore {
         $targetLeft = $winLeft + [double]$script:Prefs.customOffsetX
         $targetTop  = $winTop + [double]$script:Prefs.customOffsetY
       } else {
-        # Right-align tightly beside the top-right "..." button while staying clear of window buttons
-        $rightMargin = 180.0
+        # Right-align beside the top-right vertical dots button with balanced breathing room
+        $rightMargin = 196.0
         $preferredLeft = $winLeft + $winWidth - $pillW - $rightMargin
         $minLeft = $winLeft + 190.0
         $targetLeft = [Math]::Max($minLeft, $preferredLeft)
-        $targetTop = $winTop + 1.0
+        $targetTop = $winTop + 5.0
       }
 
       if ([Math]::Abs($window.Left - $targetLeft) -gt 0.5) { $window.Left = $targetLeft }
